@@ -1,12 +1,16 @@
 import uuid
 import time
-import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, status, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+from sqlalchemy import select, text
+
+from backend.db import get_db
+from backend.models import Event, Receipt, FileEvent
 
 app = FastAPI()
 
@@ -59,46 +63,6 @@ def resolve_workspace_path(rel_path: str) -> Path:
     return candidate
 
 
-# --- Database ---
-
-conn = sqlite3.connect("events.db", check_same_thread=False)
-# We will create cursors per-request instead of sharing a global cursor.
-
-with conn:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS events (
-            id TEXT PRIMARY KEY,
-            timestamp INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            parentId TEXT
-        )
-        """
-    )
-
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS receipts (
-            id TEXT PRIMARY KEY,
-            eventId TEXT NOT NULL,
-            status TEXT NOT NULL,
-            details TEXT NOT NULL
-        )
-        """
-    )
-
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS file_events (
-            id TEXT PRIMARY KEY,
-            eventId TEXT NOT NULL,
-            path TEXT NOT NULL,
-            timestamp INTEGER NOT NULL
-        )
-        """
-    )
-
-
 # --- Pydantic models ---
 
 class EventCreate(BaseModel):
@@ -149,70 +113,52 @@ class FileSaveResponse(BaseModel):
 
 # --- Helpers ---
 
-def event_exists(cur: sqlite3.Cursor, event_id: str) -> bool:
-    row = cur.execute("SELECT 1 FROM events WHERE id = ?", (event_id,)).fetchone()
+def event_exists_db(db: Session, event_id: str) -> bool:
+    row = db.execute(select(Event).filter_by(id=event_id)).scalar_one_or_none()
     return row is not None
 
 
 # --- Endpoints ---
 
 @app.post("/events", response_model=EventResponse)
-def create_event(body: EventCreate):
+def create_event(body: EventCreate, db: Session = Depends(get_db)):
     name = body.name
     parentId = body.parentId
 
     # validate parentId if provided
-    cur = conn.cursor()
-    try:
-        if parentId is not None and not event_exists(cur, parentId):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="parentId does not reference an existing event",
-            )
-
-        event_id = str(uuid.uuid4())
-        timestamp = int(time.time())
-
-        cur.execute(
-            """
-            INSERT INTO events (id, timestamp, name, parentId)
-            VALUES (?, ?, ?, ?)
-            """,
-            (event_id, timestamp, name, parentId),
+    if parentId is not None and not event_exists_db(db, parentId):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="parentId does not reference an existing event",
         )
-        conn.commit()
 
-        return EventResponse(id=event_id, timestamp=timestamp, name=name, parentId=parentId)
-    finally:
-        cur.close()
+    event_id = str(uuid.uuid4())
+    timestamp = int(time.time())
+
+    ev = Event(id=event_id, timestamp=timestamp, name=name, parentId=parentId)
+    db.add(ev)
+    db.commit()
+    # refresh to ensure we have any defaults
+    db.refresh(ev)
+
+    return EventResponse(id=event_id, timestamp=timestamp, name=name, parentId=parentId)
 
 
 @app.get("/events", response_model=list[EventResponse])
-def list_events():
-    cur = conn.cursor()
-    try:
-        rows = cur.execute(
-            """
-            SELECT id, timestamp, name, parentId
-            FROM events
-            ORDER BY timestamp ASC
-            """
-        ).fetchall()
-
-        return [EventResponse(id=row[0], timestamp=row[1], name=row[2], parentId=row[3]) for row in rows]
-    finally:
-        cur.close()
+def list_events(db: Session = Depends(get_db)):
+    rows = db.execute(select(Event).order_by(Event.timestamp.asc())).scalars().all()
+    return [EventResponse(id=r.id, timestamp=r.timestamp, name=r.name, parentId=r.parentId) for r in rows]
 
 
 @app.get("/lineage/{event_id}", response_model=list[EventResponse])
-def get_lineage(event_id: str):
-    cur = conn.cursor()
-    try:
-        query = """
+def get_lineage(event_id: str, db: Session = Depends(get_db)):
+    # Use a recursive CTE via raw SQL for portability
+    query = text(
+        """
         WITH RECURSIVE lineage(id, timestamp, name, parentId) AS (
             SELECT id, timestamp, name, parentId
             FROM events
-            WHERE id = ?
+            WHERE id = :event_id
 
             UNION ALL
 
@@ -223,62 +169,40 @@ def get_lineage(event_id: str):
         )
         SELECT * FROM lineage;
         """
+    )
 
-        rows = cur.execute(query, (event_id,)).fetchall()
-
-        return [EventResponse(id=row[0], timestamp=row[1], name=row[2], parentId=row[3]) for row in rows]
-    finally:
-        cur.close()
+    result = db.execute(query, {"event_id": event_id}).fetchall()
+    return [EventResponse(id=row[0], timestamp=row[1], name=row[2], parentId=row[3]) for row in result]
 
 
 @app.post("/events/{event_id}/receipt", response_model=ReceiptResponse)
-def issue_receipt(event_id: str, body: ReceiptCreate):
+def issue_receipt(event_id: str, body: ReceiptCreate, db: Session = Depends(get_db)):
     status_val = body.status
     details = body.details
 
-    cur = conn.cursor()
-    try:
-        if not event_exists(cur, event_id):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="event_id does not exist",
-            )
-
-        receipt_id = str(uuid.uuid4())
-
-        cur.execute(
-            """
-            INSERT INTO receipts (id, eventId, status, details)
-            VALUES (?, ?, ?, ?)
-            """,
-            (receipt_id, event_id, status_val, details),
+    if not event_exists_db(db, event_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="event_id does not exist",
         )
 
-        conn.commit()
+    receipt_id = str(uuid.uuid4())
+    r = Receipt(id=receipt_id, eventId=event_id, status=status_val, details=details)
+    db.add(r)
+    db.commit()
+    db.refresh(r)
 
-        return ReceiptResponse(id=receipt_id, eventId=event_id, status=status_val, details=details)
-    finally:
-        cur.close()
+    return ReceiptResponse(id=receipt_id, eventId=event_id, status=status_val, details=details)
 
 
 @app.get("/receipts", response_model=list[ReceiptResponse])
-def list_receipts():
-    cur = conn.cursor()
-    try:
-        rows = cur.execute(
-            """
-            SELECT id, eventId, status, details
-            FROM receipts
-            """
-        ).fetchall()
-
-        return [ReceiptResponse(id=row[0], eventId=row[1], status=row[2], details=row[3]) for row in rows]
-    finally:
-        cur.close()
+def list_receipts(db: Session = Depends(get_db)):
+    rows = db.execute(select(Receipt)).scalars().all()
+    return [ReceiptResponse(id=r.id, eventId=r.eventId, status=r.status, details=r.details) for r in rows]
 
 
 @app.post("/file/open", response_model=FileOpenResponse)
-def open_file(body: FileOpenRequest):
+def open_file(body: FileOpenRequest, db: Session = Depends(get_db)):
     path = body.path
 
     # restrict path to workspace
@@ -290,47 +214,29 @@ def open_file(body: FileOpenRequest):
     timestamp = int(time.time())
     event_id = str(uuid.uuid4())
 
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            """
-            INSERT INTO events (id, timestamp, name, parentId)
-            VALUES (?, ?, ?, ?)
-            """,
-            (event_id, timestamp, "File.Opened", None),
-        )
+    # store relative path in DB for portability
+    rel_path = Path(path).as_posix()
 
-        file_event_id = str(uuid.uuid4())
+    ev = Event(id=event_id, timestamp=timestamp, name="File.Opened", parentId=None)
+    fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=rel_path, timestamp=timestamp)
 
-        # store relative path in DB for portability
-        rel_path = Path(path).as_posix()
+    db.add(ev)
+    db.add(fe)
+    db.commit()
 
-        cur.execute(
-            """
-            INSERT INTO file_events (id, eventId, path, timestamp)
-            VALUES (?, ?, ?, ?)
-            """,
-            (file_event_id, event_id, rel_path, timestamp),
-        )
+    content = ""
+    if resolved.exists():
+        try:
+            with open(resolved, "r", encoding="utf-8") as f:
+                content = f.read()
+        except UnicodeDecodeError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="file is not valid UTF-8 text")
 
-        conn.commit()
-
-        if resolved.exists():
-            try:
-                with open(resolved, "r", encoding="utf-8") as f:
-                    content = f.read()
-            except UnicodeDecodeError:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="file is not valid UTF-8 text")
-        else:
-            content = ""
-
-        return FileOpenResponse(eventId=event_id, path=rel_path, content=content)
-    finally:
-        cur.close()
+    return FileOpenResponse(eventId=event_id, path=rel_path, content=content)
 
 
 @app.post("/file/save", response_model=FileSaveResponse)
-def save_file(body: FileSaveRequest):
+def save_file(body: FileSaveRequest, db: Session = Depends(get_db)):
     path = body.path
     content = body.content
 
@@ -360,45 +266,19 @@ def save_file(body: FileSaveRequest):
     with open(resolved, "w", encoding="utf-8") as f:
         f.write(content)
 
-    cur = conn.cursor()
-    try:
-        row = cur.execute(
-            """
-            SELECT eventId
-            FROM file_events
-            WHERE path = ?
-            ORDER BY timestamp DESC
-            LIMIT 1
-            """,
-            (Path(path).as_posix(),),
-        ).fetchone()
+    # find latest file event for this path
+    last = db.execute(
+        select(FileEvent).where(FileEvent.path == Path(path).as_posix()).order_by(FileEvent.timestamp.desc()).limit(1)
+    ).scalars().first()
 
-        parent_id = None
-        if row:
-            parent_id = row[0]
+    parent_id = last.eventId if last else None
 
-        event_id = str(uuid.uuid4())
+    event_id = str(uuid.uuid4())
+    ev = Event(id=event_id, timestamp=timestamp, name="File.Saved", parentId=parent_id)
+    fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=Path(path).as_posix(), timestamp=timestamp)
 
-        cur.execute(
-            """
-            INSERT INTO events (id, timestamp, name, parentId)
-            VALUES (?, ?, ?, ?)
-            """,
-            (event_id, timestamp, "File.Saved", parent_id),
-        )
+    db.add(ev)
+    db.add(fe)
+    db.commit()
 
-        file_event_id = str(uuid.uuid4())
-
-        cur.execute(
-            """
-            INSERT INTO file_events (id, eventId, path, timestamp)
-            VALUES (?, ?, ?, ?)
-            """,
-            (file_event_id, event_id, Path(path).as_posix(), timestamp),
-        )
-
-        conn.commit()
-
-        return FileSaveResponse(eventId=event_id, path=Path(path).as_posix(), status="saved", parentId=parent_id)
-    finally:
-        cur.close()
+    return FileSaveResponse(eventId=event_id, path=Path(path).as_posix(), status="saved", parentId=parent_id)
