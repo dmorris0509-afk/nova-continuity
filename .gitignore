@@ -1,17 +1,30 @@
+# Git ignore for common files
+
 # Python
 __pycache__/
-*.pyc
-
-# Virtual environments
-.venv/
+*.py[cod]
 venv/
+.env
+.env.*
+.envrc
 
-# SQLite databases
-*.db
+# Byte-compiled / optimized
+*.pyc
+*.pyo
 
 # macOS
 .DS_Store
 
-# Cursor
-.cursor/
+# Node
+node_modules/
 
+# Logs
+*.log
+
+# Distribution
+dist/
+build/
+
+# Editor
+.vscode/
+.idea/

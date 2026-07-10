@@ -1,0 +1,7 @@
+# CODEOWNERS
+
+# Define owners for top-level areas
+/services/ @your-org/maintainers
+/architecture/ @your-org/architects
+/governance/ @your-org/governance
+/decisions/ @your-org/architects
