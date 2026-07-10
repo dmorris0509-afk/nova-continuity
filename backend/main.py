@@ -6,7 +6,7 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 app = FastAPI()
 
@@ -20,6 +20,22 @@ app.add_middleware(
 # --- Workspace (sandbox for file operations) ---
 BASE_WORKSPACE = Path(__file__).parent / "workspace"
 BASE_WORKSPACE.mkdir(exist_ok=True)
+
+# file handling policy
+MAX_FILE_SIZE = 1_000_000  # bytes (1 MB)
+ALLOWED_TEXT_EXTENSIONS = {
+    ".txt",
+    ".md",
+    ".py",
+    ".json",
+    ".csv",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".js",
+    ".ts",
+    ".css",
+}
 
 
 def resolve_workspace_path(rel_path: str) -> Path:
@@ -85,11 +101,21 @@ with conn:
 
 # --- Pydantic models ---
 
+class EventCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    parentId: Optional[str] = None
+
+
 class EventResponse(BaseModel):
     id: str
     timestamp: int
     name: str
     parentId: Optional[str] = None
+
+
+class ReceiptCreate(BaseModel):
+    status: str = "PASS"
+    details: str = "Receipt issued"
 
 
 class ReceiptResponse(BaseModel):
@@ -99,10 +125,19 @@ class ReceiptResponse(BaseModel):
     details: str
 
 
+class FileOpenRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+
+
 class FileOpenResponse(BaseModel):
     eventId: str
     path: str
     content: str
+
+
+class FileSaveRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    content: str = Field(..., max_length=MAX_FILE_SIZE)
 
 
 class FileSaveResponse(BaseModel):
@@ -122,7 +157,10 @@ def event_exists(cur: sqlite3.Cursor, event_id: str) -> bool:
 # --- Endpoints ---
 
 @app.post("/events", response_model=EventResponse)
-def create_event(name: str, parentId: Optional[str] = None):
+def create_event(body: EventCreate):
+    name = body.name
+    parentId = body.parentId
+
     # validate parentId if provided
     cur = conn.cursor()
     try:
@@ -194,7 +232,10 @@ def get_lineage(event_id: str):
 
 
 @app.post("/events/{event_id}/receipt", response_model=ReceiptResponse)
-def issue_receipt(event_id: str, status: str = "PASS", details: str = "Receipt issued"):
+def issue_receipt(event_id: str, body: ReceiptCreate):
+    status_val = body.status
+    details = body.details
+
     cur = conn.cursor()
     try:
         if not event_exists(cur, event_id):
@@ -210,12 +251,12 @@ def issue_receipt(event_id: str, status: str = "PASS", details: str = "Receipt i
             INSERT INTO receipts (id, eventId, status, details)
             VALUES (?, ?, ?, ?)
             """,
-            (receipt_id, event_id, status, details),
+            (receipt_id, event_id, status_val, details),
         )
 
         conn.commit()
 
-        return ReceiptResponse(id=receipt_id, eventId=event_id, status=status, details=details)
+        return ReceiptResponse(id=receipt_id, eventId=event_id, status=status_val, details=details)
     finally:
         cur.close()
 
@@ -237,7 +278,9 @@ def list_receipts():
 
 
 @app.post("/file/open", response_model=FileOpenResponse)
-def open_file(path: str):
+def open_file(body: FileOpenRequest):
+    path = body.path
+
     # restrict path to workspace
     try:
         resolved = resolve_workspace_path(path)
@@ -259,33 +302,56 @@ def open_file(path: str):
 
         file_event_id = str(uuid.uuid4())
 
+        # store relative path in DB for portability
+        rel_path = Path(path).as_posix()
+
         cur.execute(
             """
             INSERT INTO file_events (id, eventId, path, timestamp)
             VALUES (?, ?, ?, ?)
             """,
-            (file_event_id, event_id, str(resolved), timestamp),
+            (file_event_id, event_id, rel_path, timestamp),
         )
 
         conn.commit()
 
         if resolved.exists():
-            with open(resolved, "r", encoding="utf-8") as f:
-                content = f.read()
+            try:
+                with open(resolved, "r", encoding="utf-8") as f:
+                    content = f.read()
+            except UnicodeDecodeError:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="file is not valid UTF-8 text")
         else:
             content = ""
 
-        return FileOpenResponse(eventId=event_id, path=str(resolved), content=content)
+        return FileOpenResponse(eventId=event_id, path=rel_path, content=content)
     finally:
         cur.close()
 
 
 @app.post("/file/save", response_model=FileSaveResponse)
-def save_file(path: str, content: str):
+def save_file(body: FileSaveRequest):
+    path = body.path
+    content = body.content
+
     try:
         resolved = resolve_workspace_path(path)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    # enforce size limit
+    content_bytes = content.encode("utf-8")
+    if len(content_bytes) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="file content too large")
+
+    # optional: check extension and content type
+    ext = Path(path).suffix.lower()
+    if ext and ext not in ALLOWED_TEXT_EXTENSIONS:
+        # allow unknown extensions but attempt to ensure text
+        try:
+            content_bytes.decode("utf-8")
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="binary files are not allowed")
 
     timestamp = int(time.time())
 
@@ -304,7 +370,7 @@ def save_file(path: str, content: str):
             ORDER BY timestamp DESC
             LIMIT 1
             """,
-            (str(resolved),),
+            (Path(path).as_posix(),),
         ).fetchone()
 
         parent_id = None
@@ -328,11 +394,11 @@ def save_file(path: str, content: str):
             INSERT INTO file_events (id, eventId, path, timestamp)
             VALUES (?, ?, ?, ?)
             """,
-            (file_event_id, event_id, str(resolved), timestamp),
+            (file_event_id, event_id, Path(path).as_posix(), timestamp),
         )
 
         conn.commit()
 
-        return FileSaveResponse(eventId=event_id, path=str(resolved), status="saved", parentId=parent_id)
+        return FileSaveResponse(eventId=event_id, path=Path(path).as_posix(), status="saved", parentId=parent_id)
     finally:
         cur.close()
