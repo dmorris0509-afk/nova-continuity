@@ -1,7 +1,6 @@
 import uuid
 import time
 import os
-import tempfile
 import hmac
 from pathlib import Path
 from typing import Optional
@@ -18,6 +17,7 @@ from backend.cse.schemas import TransitionRequest
 from backend.cse.service import process_transition
 from backend.config import settings
 from backend.ledger.verify import verify_ledger
+from backend.workspace_fs import open_parent, read_regular, atomic_replace, remove_file
 
 app = FastAPI()
 
@@ -253,25 +253,28 @@ def list_receipts(db: Session = Depends(get_db), _auth: None = Depends(require_s
 def open_file(body: FileOpenRequest, db: Session = Depends(get_db), _auth: None = Depends(require_scope("files:read"))):
     try:
         validate_text_path(body.path)
-        resolved = resolve_workspace_path(body.path)
+        parent_fd, name, rel_path = open_parent(BASE_WORKSPACE, body.path, create=False)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    content = ""
-    if resolved.exists():
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="workspace path does not exist")
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="workspace path contains an unsafe or inaccessible directory") from exc
+    try:
         try:
-            if not resolved.is_file() or resolved.is_symlink():
-                raise HTTPException(status_code=400, detail="path must identify a regular file")
-            if resolved.stat().st_size > MAX_FILE_SIZE:
-                raise HTTPException(status_code=413, detail="file exceeds the 1 MB limit")
-            with resolved.open("r", encoding="utf-8") as handle:
-                content = handle.read(MAX_FILE_SIZE + 1)
-            if len(content.encode("utf-8")) > MAX_FILE_SIZE:
-                raise HTTPException(status_code=413, detail="file exceeds the 1 MB limit")
+            raw = read_regular(parent_fd, name, MAX_FILE_SIZE)
+        except OverflowError as exc:
+            raise HTTPException(status_code=413, detail="file exceeds the 1 MB limit") from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="path must identify a regular UTF-8 file") from exc
+        try:
+            content = raw.decode("utf-8") if raw is not None else ""
         except UnicodeDecodeError as exc:
             raise HTTPException(status_code=400, detail="file is not valid UTF-8 text") from exc
+    finally:
+        os.close(parent_fd)
     timestamp = int(time.time())
     event_id = str(uuid.uuid4())
-    rel_path = Path(body.path).as_posix()
     ev = Event(id=event_id, timestamp=timestamp, name="File.Opened", parentId=None)
     fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=rel_path, timestamp=timestamp)
     try:
@@ -287,52 +290,43 @@ def open_file(body: FileOpenRequest, db: Session = Depends(get_db), _auth: None 
 def save_file(body: FileSaveRequest, db: Session = Depends(get_db), _auth: None = Depends(require_scope("files:write"))):
     try:
         validate_text_path(body.path)
-        resolved = resolve_workspace_path(body.path)
+        content_bytes = body.content.encode("utf-8")
+        if len(content_bytes) > MAX_FILE_SIZE:
+            raise HTTPException(status_code=413, detail="file content too large")
+        parent_fd, name, rel_path = open_parent(BASE_WORKSPACE, body.path, create=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    content_bytes = body.content.encode("utf-8")
-    if len(content_bytes) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="file content too large")
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    # Re-resolve after directory creation; reject symlink targets and non-regular existing files.
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="secure filesystem operations are unavailable") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="workspace path contains an unsafe or inaccessible directory") from exc
     try:
-        resolved = resolve_workspace_path(body.path)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if resolved.exists() and (resolved.is_symlink() or not resolved.is_file()):
-        raise HTTPException(status_code=400, detail="target must be a regular file, not a symlink")
-    previous_bytes = resolved.read_bytes() if resolved.exists() else None
-    fd, temp_name = tempfile.mkstemp(prefix=".nova-", dir=str(resolved.parent))
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content_bytes)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_name, resolved)
-        timestamp = int(time.time())
-        last = db.execute(select(FileEvent).where(FileEvent.path == Path(body.path).as_posix()).order_by(FileEvent.timestamp.desc()).limit(1)).scalars().first()
-        parent_id = last.eventId if last else None
-        event_id = str(uuid.uuid4())
-        ev = Event(id=event_id, timestamp=timestamp, name="File.Saved", parentId=parent_id)
-        fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=Path(body.path).as_posix(), timestamp=timestamp)
-        db.add_all([ev, fe])
-        db.commit()
-    except Exception:
-        db.rollback()
-        if previous_bytes is None:
-            resolved.unlink(missing_ok=True)
-        else:
-            restore_fd, restore_name = tempfile.mkstemp(prefix=".nova-restore-", dir=str(resolved.parent))
-            with os.fdopen(restore_fd, "wb") as restore:
-                restore.write(previous_bytes)
-                restore.flush()
-                os.fsync(restore.fileno())
-            os.replace(restore_name, resolved)
-        raise
+        try:
+            previous_bytes = read_regular(parent_fd, name, MAX_FILE_SIZE)
+        except OverflowError as exc:
+            raise HTTPException(status_code=413, detail="existing file exceeds the 1 MB limit") from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="target must be a regular file, not a symlink") from exc
+        atomic_replace(parent_fd, name, content_bytes)
+        try:
+            timestamp = int(time.time())
+            last = db.execute(select(FileEvent).where(FileEvent.path == rel_path).order_by(FileEvent.timestamp.desc()).limit(1)).scalars().first()
+            parent_id = last.eventId if last else None
+            event_id = str(uuid.uuid4())
+            ev = Event(id=event_id, timestamp=timestamp, name="File.Saved", parentId=parent_id)
+            fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=rel_path, timestamp=timestamp)
+            db.add_all([ev, fe])
+            db.commit()
+        except Exception:
+            db.rollback()
+            if previous_bytes is None:
+                remove_file(parent_fd, name)
+            else:
+                atomic_replace(parent_fd, name, previous_bytes)
+            raise
     finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
-    return FileSaveResponse(eventId=event_id, path=Path(body.path).as_posix(), status="saved", parentId=parent_id)
+        os.close(parent_fd)
+    return FileSaveResponse(eventId=event_id, path=rel_path, status="saved", parentId=parent_id)
 
 
 @app.post("/cse/transition")
