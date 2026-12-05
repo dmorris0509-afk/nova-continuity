@@ -39,7 +39,22 @@ def event_binding_hash(event):
     return sha256_hex(canonical_json_bytes(bound))
 
 def chain_hash(prev_hash, payload_hash, event_seq, created_at):
+    """Legacy v1/v2 chain digest; retained for historical verification."""
     body = {"prev_hash": prev_hash, "payload_hash": payload_hash, "event_seq": int(event_seq), "created_at": _timestamp_text(created_at)}
+    return sha256_hex(canonical_json_bytes(body))
+
+def signed_ledger_hash(prev_hash, event_binding, event_seq, created_at, signer_id, binding_version):
+    """Version-3 digest binds event content and the asserted signer identity."""
+    if not isinstance(signer_id, str) or not signer_id.strip():
+        raise ValueError("signer_id must be a non-empty string")
+    body = {
+        "prev_hash": prev_hash,
+        "event_binding": event_binding,
+        "event_seq": int(event_seq),
+        "created_at": _timestamp_text(created_at),
+        "signer_id": signer_id,
+        "binding_version": int(binding_version),
+    }
     return sha256_hex(canonical_json_bytes(body))
 
 class LocalSigner:

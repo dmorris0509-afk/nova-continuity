@@ -24,7 +24,7 @@ Use Python 3.11:
 The token-to-scope mapping is a JSON object in `API_TOKENS`. Keep tokens in a secret manager or deployment secret store, rotate them deliberately, and do not put secrets in source control, logs, screenshots, or issue comments.
 
 ## Signer trust and rotation
-Ledger verification uses `TRUSTED_SIGNER_PUBLIC_KEYS`, keyed by signer ID. Verification does not derive trust from the ledger row or the private signing key. To rotate, deploy the new public key under a new signer ID before signing with the corresponding private key. Keep old public keys available while historical records signed by them remain in the ledger. Removing an old key intentionally makes those historical records unverifiable.
+Ledger verification uses `TRUSTED_SIGNER_PUBLIC_KEYS`, keyed by signer ID. Verification does not derive trust from the ledger row or the private signing key. To rotate, deploy the new public key under a new signer ID before signing with the corresponding private key. Keep old public keys available while historical records signed by them remain in the ledger. Removing an old key intentionally makes those historical records unverifiable. Version 3 cryptographically binds the signer ID to each new signature; earlier versions do not provide that attribution guarantee.
 
 ## Operational boundaries
 The Compose stack binds the API to loopback on port 8000 by default. Put a properly configured TLS reverse proxy in front before remote exposure. Back up PostgreSQL and signing keys independently. The filesystem and database cannot participate in one atomic transaction; file-save rollback is compensating behavior, not a distributed transaction. Complete a security review, backup/restore drill, and deployment-specific threat assessment before production use.
@@ -39,7 +39,7 @@ The script creates a uniquely named acceptance contract and event, verifies idem
 ## Event integrity and legacy coverage
 
 - All API-created events must be appended through the signed ledger writer. Direct ORM inserts into `events` are not an authorized event-ingestion path.
-- Ledger binding version 1 verifies the historical payload-only digest. Binding version 2 hashes the complete event identity and content (`id`, `timestamp`, `name`, `parentId`, `payload`, and `metadata`) before it is chained and signed.
+- Ledger binding version 1 verifies the historical payload-only digest. Version 2 hashes the complete event identity and content (`id`, `timestamp`, `name`, `parentId`, `payload`, and `metadata`) but does not bind signer identity. Version 3 retains complete event binding and includes `signer_id` and `binding_version` in the signed chain digest. New appends use version 3. Versions 1 and 2 remain verifiable for historical integrity, but are reported as incomplete coverage; do not rewrite historical signatures.
 - Migration `20261205_02` classifies pre-existing events without ledger records in `legacy_event_baselines` as `pre-ledger-unsigned`. This is an explicit historical classification, not a signature or proof of authenticity. `/ledger/verify` reports incomplete coverage (`valid: false`) while any such baseline events remain.
 - A successful verification requires every event to have a ledger record and every ledger record to pass sequence, chain, event-binding, and trusted-signature checks.
 - PostgreSQL ledger writes use a transaction-scoped advisory lock. This is a single-database serialization mechanism and a throughput tradeoff; it does not coordinate independent databases or regions.

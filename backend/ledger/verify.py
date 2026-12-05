@@ -2,7 +2,7 @@ from sqlalchemy import select, func
 from nacl.signing import VerifyKey
 from nacl.exceptions import BadSignatureError
 from backend.models import Event, LedgerRecord, LegacyEventBaseline
-from backend.ledger.crypto import canonical_json_bytes, sha256_hex, chain_hash, event_binding_hash
+from backend.ledger.crypto import canonical_json_bytes, sha256_hex, chain_hash, event_binding_hash, signed_ledger_hash
 
 def verify_ledger(db, trusted_public_keys):
     # Exhaustive coverage check: every event must either have a signed ledger
@@ -40,12 +40,18 @@ def verify_ledger(db, trusted_public_keys):
             legacy_binding_records += 1
             computed_payload_hash = sha256_hex(canonical_json_bytes(event.payload))
         elif record.binding_version == 2:
+            legacy_binding_records += 1
+            computed_payload_hash = event_binding_hash(event)
+        elif record.binding_version == 3:
             computed_payload_hash = event_binding_hash(event)
         else:
             return {"valid": False, "verified_records": expected_seq - 1, "failed_record": record.seq, "reason": "unsupported event binding version"}
         if computed_payload_hash != record.payload_hash:
             return {"valid": False, "verified_records": expected_seq - 1, "failed_record": record.seq, "reason": "event binding hash mismatch"}
-        computed_chain_hash = chain_hash(previous_hash, computed_payload_hash, event.seq, record.created_at)
+        if record.binding_version == 3:
+            computed_chain_hash = signed_ledger_hash(previous_hash, computed_payload_hash, event.seq, record.created_at, record.signer_id, record.binding_version)
+        else:
+            computed_chain_hash = chain_hash(previous_hash, computed_payload_hash, event.seq, record.created_at)
         if computed_chain_hash != record.chain_hash:
             return {"valid": False, "verified_records": expected_seq - 1, "failed_record": record.seq, "reason": "chain hash mismatch"}
         public_key_hex = trusted_public_keys.get(record.signer_id)
@@ -64,4 +70,4 @@ def verify_ledger(db, trusted_public_keys):
                 "coverage": "all events are ledgered, but some signatures bind payload only"}
     return {"valid": True, "verified_records": len(rows), "failed_record": None, "reason": None,
             "legacy_baseline_events": 0, "legacy_binding_records": 0,
-            "coverage": "all events are signed and fully bound"}
+            "coverage": "all events are signed and fully bound, including signer identity"}

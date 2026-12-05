@@ -1,6 +1,6 @@
 import pytest
 from backend.ledger.append import append_event_with_ledger
-from backend.ledger.crypto import LocalSigner, event_binding_hash
+from backend.ledger.crypto import LocalSigner, event_binding_hash, signed_ledger_hash
 from nacl.signing import VerifyKey
 
 def test_tamper_payload_breaks_verification(db_session, test_signing_key_hex):
@@ -23,7 +23,7 @@ def test_tamper_payload_breaks_verification(db_session, test_signing_key_hex):
     from backend.ledger.crypto import chain_hash
     payload_hash = event_binding_hash(ev)
     vk = VerifyKey(bytes.fromhex(signer.public_key_hex()))
-    new_chain = chain_hash(ledger_row.prev_hash, payload_hash, ledger_row.event_seq, ledger_row.created_at)
+    new_chain = signed_ledger_hash(ledger_row.prev_hash, payload_hash, ledger_row.event_seq, ledger_row.created_at, ledger_row.signer_id, ledger_row.binding_version)
     # verification should fail when comparing signature against tampered chain
     with pytest.raises(Exception):
         vk.verify(bytes.fromhex(new_chain), ledger_row.signature)

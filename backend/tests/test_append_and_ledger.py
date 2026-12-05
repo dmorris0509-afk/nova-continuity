@@ -23,7 +23,7 @@ def test_append_event_with_ledger_creates_rows(db_session, test_signing_key_hex)
     assert ledger is not None
 
     from backend.ledger.crypto import event_binding_hash
-    assert ledger.binding_version == 2
+    assert ledger.binding_version == 3
     assert event_binding_hash(ev) == ledger.payload_hash
 
     from nacl.signing import VerifyKey
