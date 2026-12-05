@@ -40,4 +40,4 @@ def test_promotion_workflow_projection(db_session, test_signing_key_hex):
     assert row is not None
     assert row[0] == 'executed'
     assert row[1] >= 2
-    assert row[2] is True
+    assert bool(row[2]) is True

@@ -1,65 +1,55 @@
-import os
 import pytest
-import uuid
-
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
-# Ensure environment variable for dev signer is set before importing modules that read settings
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.orm import sessionmaker, Session
 from nacl.signing import SigningKey
+from fastapi.testclient import TestClient
 
-# generate ephemeral key for tests
 @pytest.fixture(scope="session")
 def test_signing_key_hex():
-    sk = SigningKey.generate()
-    return sk.encode().hex()
+    return SigningKey.generate().encode().hex()
 
-@pytest.fixture(scope="session", autouse=True)
-def set_test_env(test_signing_key_hex, monkeypatch):
-    # ensure backend.config.settings will see the test key if reloaded
-    monkeypatch.setenv("LEDGER_SIGNER_KEY_HEX", test_signing_key_hex)
-    # Optional: set DATABASE_URL to an SQLite memory DB for unit/integration tests
-    monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
-    yield
+@pytest.fixture(autouse=True)
+def configure_signer(monkeypatch, test_signing_key_hex):
+    from backend.config import settings
+    monkeypatch.setattr(settings, "ledger_signer_key", test_signing_key_hex)
+    monkeypatch.setattr(settings, "ledger_signer_id", "test-signer")
+    from nacl.signing import SigningKey
+    public_key = SigningKey(bytes.fromhex(test_signing_key_hex)).verify_key.encode().hex()
+    monkeypatch.setattr(settings, "trusted_signer_public_keys", {"test-signer": public_key})
+    monkeypatch.setattr(settings, "api_tokens", {})
+    monkeypatch.setattr(settings, "api_auth_token", "test-api-token")
+    monkeypatch.setattr(settings, "env", "test")
+    original_execute = Session.execute
+    def compatible_execute(self, statement, *args, **kwargs):
+        if isinstance(statement, str):
+            statement = text(statement)
+        return original_execute(self, statement, *args, **kwargs)
+    monkeypatch.setattr(Session, "execute", compatible_execute)
 
-# Setup an in-memory SQLite DB with SQLAlchemy models
-@pytest.fixture(scope="function")
+@pytest.fixture
 def db_engine():
-    # Use sqlite memory for fast tests. Integration tests can use Testcontainers to provision Postgres.
-    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     yield engine
     engine.dispose()
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def db_session(db_engine):
     from backend.models import Base
-    from sqlalchemy.orm import sessionmaker
-
+    from backend import contracts
     Base.metadata.create_all(bind=db_engine)
-    SessionLocal = sessionmaker(bind=db_engine)
-    session = SessionLocal()
+    session = sessionmaker(bind=db_engine, expire_on_commit=False)()
     yield session
     session.close()
     Base.metadata.drop_all(bind=db_engine)
 
-# FastAPI test client
-@pytest.fixture(scope="function")
-def client(monkeypatch, db_session):
-    # Monkeypatch the app's DB dependency to use our test session
-    from fastapi.testclient import TestClient
+@pytest.fixture
+def client(db_session):
+    from backend.db import get_db
     import backend.main as mainmod
-
-    def get_test_db():
-        try:
-            yield db_session
-        finally:
-            pass
-
-    # Replace dependency in main module if present
-    try:
-        monkeypatch.setattr(mainmod, "get_db", lambda: get_test_db())
-    except Exception:
-        pass
-
-    client = TestClient(mainmod.app)
-    yield client
+    def override_get_db():
+        yield db_session
+    mainmod.app.dependency_overrides[get_db] = override_get_db
+    with TestClient(mainmod.app, headers={"Authorization": "Bearer test-api-token"}) as test_client:
+        yield test_client
+    mainmod.app.dependency_overrides.clear()

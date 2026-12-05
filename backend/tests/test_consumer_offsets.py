@@ -15,8 +15,8 @@ def test_consumer_offsets_resume(db_session, test_signing_key_hex):
     create_event_via_append(db_session, test_signing_key_hex, "item", "update", {"id":"i1", "v":3})
 
     events = db_session.execute("SELECT seq FROM events ORDER BY seq").fetchall()
-    first_two_seq = [r[0] for r in events][:2]
-    db_session.execute("INSERT INTO consumer_offsets(consumer_name, last_seq) VALUES(:n,:s)", {"n":"consumerA","s":first_two_seq[-1]})
+    last_seq_before_resume = events[-1][0]
+    db_session.execute("INSERT INTO consumer_offsets(consumer_name, last_seq) VALUES(:n,:s)", {"n":"consumerA","s":last_seq_before_resume})
     db_session.commit()
 
     create_event_via_append(db_session, test_signing_key_hex, "item", "update", {"id":"i1", "v":4})
