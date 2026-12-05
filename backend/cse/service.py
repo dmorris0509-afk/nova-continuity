@@ -7,7 +7,7 @@ from backend.contracts import Contract
 from backend.config import settings
 from backend.models import IdempotencyRecord, Event, LedgerRecord
 from backend.ledger.crypto import LocalSigner, canonical_json_bytes, sha256_hex
-from backend.ledger.append import append_event_with_ledger
+from backend.ledger.append import append_event_with_ledger, lock_ledger_append
 
 def process_transition(db, transition):
     entity_type, action, payload = transition.get("entity_type"), transition.get("action"), transition.get("payload")
@@ -16,6 +16,10 @@ def process_transition(db, transition):
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
     idempotency_key = transition.get("idempotency_key")
+    # Acquire the writer lock before checking idempotency. This makes a
+    # concurrent retry observe the winner before it can allocate event/ledger
+    # sequence values, avoiding rollback-induced gaps in PostgreSQL sequences.
+    lock_ledger_append(db)
     request_fingerprint = sha256_hex(canonical_json_bytes({"entity_type": entity_type, "action": action, "payload": payload, "metadata": transition.get("metadata") or {}}))
     if idempotency_key:
         prior = db.get(IdempotencyRecord, idempotency_key)
