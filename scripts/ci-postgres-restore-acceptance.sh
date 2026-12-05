@@ -8,11 +8,12 @@ set -eu
 : "${SOURCE_PSQL_URL:?CI source psql URL required}"
 : "${PYTHON:?Python executable required}"
 command -v age >/dev/null 2>&1
-command -v pg_dump >/dev/null 2>&1
-command -v pg_restore >/dev/null 2>&1
+command -v docker >/dev/null 2>&1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 target_url="postgresql://postgres:${PGPASSWORD}@localhost:5432/nova_restore_test"
+pg_container=$(docker ps -q --filter ancestor=postgres:16-alpine | head -n 1)
+test -n "$pg_container"
 export PGPASSWORD
 # Migrations are applied by the migration principal, never the runtime principal.
 DATABASE_URL="$DATABASE_URL" "$PYTHON" -m alembic upgrade head
@@ -27,7 +28,7 @@ SQL
 # Ensure runtime can read all objects created by this migration set, including the migration table.
 psql -h localhost -U postgres -d nova_test -v ON_ERROR_STOP=1 -c 'GRANT USAGE ON SCHEMA public TO nova_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA public TO nova_runtime; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO nova_runtime'
 # Dump using the restricted runtime principal, then encrypt with an ephemeral CI-only age key.
-if ! PGPASSWORD="$RUNTIME_PASSWORD" pg_dump -h localhost -U nova_runtime -d nova_test -Fc > "$work/source.dump" 2> "$work/pg_dump.log"; then cat "$work/pg_dump.log" >&2; exit 1; fi
+if ! docker exec -e PGPASSWORD="$RUNTIME_PASSWORD" "$pg_container" pg_dump -h localhost -U nova_runtime -d nova_test -Fc > "$work/source.dump" 2> "$work/pg_dump.log"; then cat "$work/pg_dump.log" >&2; exit 1; fi
 age-keygen -o "$work/age-key" 2> "$work/age-keygen.log"
 recipient=$(awk 'tolower($0) ~ /public key:/ {print $NF}' "$work/age-keygen.log")
 test -n "$recipient"
@@ -35,8 +36,8 @@ age -r "$recipient" -o "$work/source.dump.age" "$work/source.dump"
 age -d -i "$work/age-key" -o "$work/decrypted.dump" "$work/source.dump.age"
 cmp "$work/source.dump" "$work/decrypted.dump"
 # Create a distinct empty target DB; no DROP/overwrite operation is used.
-psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE nova_restore_test'
-pg_restore --exit-on-error --no-owner --dbname="$target_url" "$work/decrypted.dump"
+docker exec -e PGPASSWORD="$PGPASSWORD" "$pg_container" psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE nova_restore_test'
+docker exec -i -e PGPASSWORD="$PGPASSWORD" "$pg_container" pg_restore --exit-on-error --no-owner --dbname="$target_url" - < "$work/decrypted.dump"
 # Compare relevant source and restored row counts.
 for table in events ledger legacy_event_baselines receipts file_events contracts idempotency_records; do
   source_count=$(psql "$SOURCE_PSQL_URL" -Atqc "SELECT count(*) FROM public.\"$table\"")
