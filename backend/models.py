@@ -3,7 +3,6 @@ from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
 
-
 class Event(Base):
     __tablename__ = "events"
     seq = Column(Integer, primary_key=True, autoincrement=True)
@@ -12,10 +11,8 @@ class Event(Base):
     name = Column(String, nullable=False)
     parentId = Column(String, nullable=True)
     payload = Column(JSON, nullable=True)
-    # "metadata" is reserved by SQLAlchemy Declarative; retain the DB column name.
     event_metadata = Column("metadata", JSON, nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
-
 
 class Receipt(Base):
     __tablename__ = "receipts"
@@ -24,14 +21,12 @@ class Receipt(Base):
     status = Column(String, nullable=False)
     details = Column(Text, nullable=False)
 
-
 class FileEvent(Base):
     __tablename__ = "file_events"
     id = Column(String, primary_key=True)
     eventId = Column(String, nullable=False)
     path = Column(String, nullable=False)
     timestamp = Column(BigInteger, nullable=False)
-
 
 class LedgerRecord(Base):
     __tablename__ = "ledger"
@@ -42,4 +37,11 @@ class LedgerRecord(Base):
     chain_hash = Column(String, nullable=False, unique=True)
     signature = Column(LargeBinary, nullable=False)
     signer_id = Column(String, nullable=False)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+
+class IdempotencyRecord(Base):
+    __tablename__ = "idempotency_records"
+    key = Column(String, primary_key=True)
+    request_hash = Column(String, nullable=False)
+    event_id = Column(String, ForeignKey("events.id"), nullable=False, unique=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)

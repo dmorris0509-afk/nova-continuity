@@ -4,7 +4,8 @@ from sqlalchemy import select
 from jsonschema import validate, ValidationError
 from backend.contracts import Contract
 from backend.config import settings
-from backend.ledger.crypto import LocalSigner
+from backend.models import IdempotencyRecord, Event
+from backend.ledger.crypto import LocalSigner, canonical_json_bytes, sha256_hex
 from backend.ledger.append import append_event_with_ledger
 
 def process_transition(db, transition):
@@ -13,6 +14,15 @@ def process_transition(db, transition):
         raise ValueError("entity_type and action are required")
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
+    idempotency_key = transition.get("idempotency_key")
+    request_fingerprint = sha256_hex(canonical_json_bytes({"entity_type": entity_type, "action": action, "payload": payload, "metadata": transition.get("metadata") or {}}))
+    if idempotency_key:
+        prior = db.get(IdempotencyRecord, idempotency_key)
+        if prior:
+            if prior.request_hash != request_fingerprint:
+                raise ValueError("idempotency key was already used for a different request")
+            event = db.execute(select(Event).where(Event.id == prior.event_id)).scalar_one()
+            return {"event_seq": event.seq, "ledger_seq": None, "event_id": event.id, "message": "duplicate request; original event returned", "replayed": True}
     contract = db.execute(select(Contract).where(Contract.entity_type == entity_type, Contract.action == action, Contract.active.is_(True)).order_by(Contract.version.desc())).scalars().first()
     if contract is None:
         raise ValueError("no active contract for transition")
@@ -25,5 +35,12 @@ def process_transition(db, transition):
     signer = LocalSigner(settings.ledger_signer_key)
     event_id = str(transition.get("request_id") or uuid.uuid4())
     envelope = {"id": event_id, "name": f"{entity_type}.{action}", "timestamp": int(time.time()), "payload": payload, "metadata": {**(transition.get("metadata") or {}), "contract_id": contract.id, "contract_version": contract.version}}
-    event_seq, ledger_seq = append_event_with_ledger(db, envelope, signer, signer_id=settings.ledger_signer_id or "local-dev")
-    return {"event_seq": event_seq, "ledger_seq": ledger_seq, "event_id": event_id, "message": "transition recorded"}
+    try:
+        event_seq, ledger_seq = append_event_with_ledger(db, envelope, signer, signer_id=settings.ledger_signer_id or "local-dev", commit=False)
+        if idempotency_key:
+            db.add(IdempotencyRecord(key=idempotency_key, request_hash=request_fingerprint, event_id=event_id))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"event_seq": event_seq, "ledger_seq": ledger_seq, "event_id": event_id, "message": "transition recorded", "replayed": False}

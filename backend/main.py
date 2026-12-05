@@ -13,14 +13,17 @@ from backend.db import get_db
 from backend.models import Event, Receipt, FileEvent
 from backend.cse.schemas import TransitionRequest
 from backend.cse.service import process_transition
+from backend.config import settings
+from backend.ledger.crypto import LocalSigner
+from backend.ledger.verify import verify_ledger
 
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_origins,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
 
 # --- Workspace (sandbox for file operations) ---
@@ -295,4 +298,15 @@ def create_transition(body: TransitionRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/ledger/verify")
+def ledger_verify(db: Session = Depends(get_db)):
+    if not settings.ledger_signer_key:
+        raise HTTPException(status_code=503, detail="ledger verification key is not configured")
+    try:
+        public_key = LocalSigner(settings.ledger_signer_key).public_key_hex()
+        return verify_ledger(db, public_key)
+    except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
