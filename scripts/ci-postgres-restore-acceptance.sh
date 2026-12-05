@@ -15,6 +15,7 @@ target_url="postgresql://postgres:${PGPASSWORD}@localhost:5432/nova_restore_test
 pg_container=$(docker ps -q --filter ancestor=postgres:16-alpine | head -n 1)
 test -n "$pg_container"
 export PGPASSWORD
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 # Migrations are applied by the migration principal, never the runtime principal.
 DATABASE_URL="$DATABASE_URL" "$PYTHON" -m alembic upgrade head
 # Representative, non-empty source rows; event is explicitly classified as legacy.
