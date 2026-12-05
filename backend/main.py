@@ -19,6 +19,7 @@ from backend.config import settings
 from backend.ledger.verify import verify_ledger
 from backend.ledger.append import append_event_with_ledger
 from backend.ledger.crypto import LocalSigner
+from backend.ledger.trust import require_active_signer
 from backend.workspace_fs import open_parent, read_regular, atomic_replace, remove_file
 
 app = FastAPI()
@@ -156,6 +157,7 @@ def append_api_event(db: Session, event_id: str, name: str, timestamp: int, payl
         raise RuntimeError("LEDGER_SIGNER_KEY must be configured to authorize events")
     signer = LocalSigner(settings.ledger_signer_key)
     signer_id = settings.ledger_signer_id or "local-dev"
+    require_active_signer(signer_id, settings.signer_policies)
     trusted_key = settings.trusted_signer_public_keys.get(signer_id)
     if not trusted_key or trusted_key.lower() != signer.public_key_hex().lower():
         raise RuntimeError("active signing key is not present in the trusted signer registry")
@@ -390,4 +392,4 @@ def create_transition(body: TransitionRequest, db: Session = Depends(get_db), _a
 def ledger_verify(db: Session = Depends(get_db), _auth: None = Depends(require_scope("ledger:verify"))):
     if not settings.trusted_signer_public_keys:
         raise HTTPException(status_code=503, detail="trusted signer public-key registry is not configured")
-    return verify_ledger(db, settings.trusted_signer_public_keys)
+    return verify_ledger(db, settings.trusted_signer_public_keys, settings.signer_policies)

@@ -8,6 +8,7 @@ from backend.config import settings
 from backend.models import IdempotencyRecord, Event, LedgerRecord
 from backend.ledger.crypto import LocalSigner, canonical_json_bytes, sha256_hex
 from backend.ledger.append import append_event_with_ledger, lock_ledger_append
+from backend.ledger.trust import require_active_signer
 
 def process_transition(db, transition):
     entity_type, action, payload = transition.get("entity_type"), transition.get("action"), transition.get("payload")
@@ -40,6 +41,7 @@ def process_transition(db, transition):
         raise RuntimeError("LEDGER_SIGNER_KEY must be configured to authorize transitions")
     signer = LocalSigner(settings.ledger_signer_key)
     signer_id = settings.ledger_signer_id or "local-dev"
+    require_active_signer(signer_id, settings.signer_policies)
     trusted_key = settings.trusted_signer_public_keys.get(signer_id)
     if not trusted_key or trusted_key.lower() != signer.public_key_hex().lower():
         raise RuntimeError("active signing key is not present in the trusted signer registry")

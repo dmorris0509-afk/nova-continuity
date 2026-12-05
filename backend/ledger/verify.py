@@ -3,8 +3,9 @@ from nacl.signing import VerifyKey
 from nacl.exceptions import BadSignatureError
 from backend.models import Event, LedgerRecord, LegacyEventBaseline
 from backend.ledger.crypto import canonical_json_bytes, sha256_hex, chain_hash, event_binding_hash, signed_ledger_hash
+from backend.ledger.trust import signer_status
 
-def verify_ledger(db, trusted_public_keys):
+def verify_ledger(db, trusted_public_keys, signer_policies=None):
     # Exhaustive coverage check: every event must either have a signed ledger
     # record or be explicitly classified as historical, unsigned legacy data.
     missing = db.execute(
@@ -62,6 +63,14 @@ def verify_ledger(db, trusted_public_keys):
             verify_key.verify(bytes.fromhex(record.chain_hash), record.signature)
         except (BadSignatureError, ValueError, TypeError):
             return {"valid": False, "verified_records": expected_seq - 1, "failed_record": record.seq, "reason": "signature invalid"}
+        try:
+            lifecycle = signer_status(record.signer_id, signer_policies)
+        except ValueError:
+            return {"valid": False, "verified_records": expected_seq, "failed_record": record.seq, "reason": "invalid signer lifecycle policy"}
+        if lifecycle == "revoked":
+            return {"valid": False, "verified_records": expected_seq, "failed_record": record.seq,
+                    "reason": "signer revoked", "cryptographic_signature_valid": True,
+                    "trust_adjudication_required": True, "signer_id": record.signer_id}
         previous_hash = record.chain_hash
     if legacy_binding_records:
         return {"valid": False, "verified_records": len(rows), "failed_record": None,

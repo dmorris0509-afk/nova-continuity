@@ -14,6 +14,7 @@ def _valid_config():
         ledger_signer_key=signing.encode().hex(),
         ledger_signer_id="production-signer-01",
         trusted_signer_public_keys={"production-signer-01": signing.verify_key.encode().hex()},
+        signer_policies={"production-signer-01": "active"},
         database_url="postgresql+psycopg://nova:secret@db:5432/nova",
     )
 
@@ -28,6 +29,8 @@ def test_production_configuration_accepts_strong_consistent_secrets():
     (lambda c: setattr(c, "api_tokens", {"t" * 40: ["*"]}), "wildcard is forbidden"),
     (lambda c: setattr(c, "ledger_signer_key", "not-a-key"), "LEDGER_SIGNER_KEY"),
     (lambda c: setattr(c, "trusted_signer_public_keys", {}), "TRUSTED_SIGNER_PUBLIC_KEYS"),
+    (lambda c: setattr(c, "signer_policies", {}), "SIGNER_POLICIES"),
+    (lambda c: setattr(c, "signer_policies", {"production-signer-01": "retired"}), "must have active lifecycle status"),
     (lambda c: setattr(c, "database_url", "sqlite:///./events.db"), "PostgreSQL psycopg"),
 ])
 def test_production_configuration_rejects_invalid_values(change, expected):

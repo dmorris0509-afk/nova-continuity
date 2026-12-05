@@ -3,6 +3,7 @@ import re
 
 from backend.config import settings
 from backend.ledger.crypto import LocalSigner
+from backend.ledger.trust import VALID_SIGNER_STATUSES
 
 _ALLOWED_SCOPES = {
     "events:read", "events:write", "receipts:read", "receipts:write",
@@ -46,6 +47,7 @@ def validate_production_configuration(config=settings):
     signer_key = getattr(config, "ledger_signer_key", None)
     signer_id = getattr(config, "ledger_signer_id", None)
     trusted = getattr(config, "trusted_signer_public_keys", None) or {}
+    policies = getattr(config, "signer_policies", None) or {}
     if not isinstance(signer_id, str) or not signer_id.strip() or any(x in signer_id.lower() for x in _PLACEHOLDER_MARKERS):
         problems.append("LEDGER_SIGNER_ID must be a non-placeholder identifier")
     signer = None
@@ -65,7 +67,15 @@ def validate_production_configuration(config=settings):
                 problems.append("TRUSTED_SIGNER_PUBLIC_KEYS values must be 32-byte hexadecimal public keys")
                 break
         if signer and signer_id and trusted.get(signer_id, "").lower() != signer.public_key_hex().lower():
-            problems.append("active signer public key does not match its trusted registry entry")
+            problems.append("active signer public key does not match its trusted signer registry entry")
+    if not isinstance(policies, dict) or set(policies) != set(trusted):
+        problems.append("SIGNER_POLICIES must define exactly one lifecycle status for every trusted signer")
+    else:
+        invalid_statuses = set(policies.values()) - VALID_SIGNER_STATUSES
+        if invalid_statuses:
+            problems.append("SIGNER_POLICIES statuses must be active, retired, or revoked")
+        if signer_id and policies.get(signer_id) != "active":
+            problems.append("LEDGER_SIGNER_ID must have active lifecycle status to sign")
 
     database_url = getattr(config, "database_url", "")
     if not isinstance(database_url, str) or not database_url.startswith("postgresql+psycopg://"):

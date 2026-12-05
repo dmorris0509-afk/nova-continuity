@@ -26,6 +26,32 @@ The token-to-scope mapping is a JSON object in `API_TOKENS`. Keep tokens in a se
 ## Signer trust and rotation
 Ledger verification uses `TRUSTED_SIGNER_PUBLIC_KEYS`, keyed by signer ID. Verification does not derive trust from the ledger row or the private signing key. To rotate, deploy the new public key under a new signer ID before signing with the corresponding private key. Keep old public keys available while historical records signed by them remain in the ledger. Removing an old key intentionally makes those historical records unverifiable. Version 3 cryptographically binds the signer ID to each new signature; earlier versions do not provide that attribution guarantee.
 
+## Signer lifecycle and trust governance
+
+`SIGNER_POLICIES` is a JSON object mapping every signer ID in `TRUSTED_SIGNER_PUBLIC_KEYS` to exactly one lifecycle status:
+
+- `active`: may create new signatures and remains trusted for verification. Exactly one signer—the configured `LEDGER_SIGNER_ID`—must be active for a production deployment.
+- `retired`: may not create new signatures; its public key remains trusted so historical signatures continue to verify. Retired public keys must remain in the registry while their records need verification.
+- `revoked`: may not create new signatures. Signatures made by this key remain cryptographically checkable, but `/ledger/verify` returns `valid: false`, `reason: signer revoked`, and `trust_adjudication_required: true`. Revocation is a trust decision, not proof that every prior signature was forged.
+
+### Controlled rotation
+
+1. Generate a new Ed25519 keypair in the approved custody boundary. Never transmit or commit the private key in a ticket, repository, or chat.
+2. Add the new public key to `TRUSTED_SIGNER_PUBLIC_KEYS` and its ID with `active` status to `SIGNER_POLICIES`; mark the previous signer `retired`. Keep both public keys.
+3. Deploy the new private key, signer ID, public-key registry, and lifecycle policy as one reviewed configuration change. Startup validation checks that the configured signing key matches the active registry entry.
+4. Verify the complete ledger. Confirm new records use the new signer ID and historical records signed by the retired key still verify.
+5. Preserve the approved change record and the pre/post verification outputs. Do not rewrite old signatures or remove retired public keys merely to simplify configuration.
+
+### Compromise and revocation
+
+1. Stop new writes using the affected signer by removing its active deployment role and marking it `revoked`; activate a separately generated replacement signer only after its public key and custody are independently checked.
+2. Preserve the compromised key's public key and all ledger/backup evidence. Do not destroy forensic material or silently relabel old signatures.
+3. Run ledger verification. A revoked signer causes trust verification to fail while reporting whether its signature remains cryptographically valid. This deliberately does not infer when compromise began: ledger `created_at` is not, by itself, an independently trusted timestamp.
+4. Require an authorized human adjudication of affected records using independent evidence before treating any historical record as trusted. Record the decision as a new, attributable governance artifact; never edit the original ledger rows.
+5. Keep the signer revoked. Re-enrollment requires a new key and signer ID, not reuse of the compromised identity.
+
+The lifecycle map is deployment configuration in this release, not an on-ledger registry or hardware-backed key manager. Configuration changes require controlled review and deployment access.
+
 ## Operational boundaries
 The Compose stack binds the API to loopback on port 8000 by default. Put a properly configured TLS reverse proxy in front before remote exposure. PostgreSQL is not published to a host port by this Compose file. Back up PostgreSQL and signing keys independently. The current Compose configuration injects secrets as container environment variables; users with Docker daemon access can inspect container configuration, so restrict Docker socket/daemon access and prefer a managed secret-injection mechanism for deployments that support it. The example Compose file expects a hexadecimal PostgreSQL password so the value can be safely embedded in the connection URL; generate a random password rather than reusing a human password. Pin base-image versions/digests and review updates as part of deployment change control.
 
