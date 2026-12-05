@@ -239,3 +239,29 @@ A controlled acceptance run was executed against an isolated ephemeral PostgreSQ
 Negative acceptance cases were also exercised: changing export bytes after manifest signing caused package verification to FAIL; changing a ledger event payload caused replay to FAIL on event binding, chain hash, and operational signature; the attestation's own reconciliation returned FAIL when its event payload was tampered; and tampering an earlier ledger event caused the later attestation record to be classified as descending from an invalid prior record. The verifier does not allow a later attestation to retain a PASS sub-result when its ledger chain ancestry has failed.
 
 The ephemeral test database and test signing keys were generated solely for this acceptance run. The machine-local acceptance package and report were written under `/tmp/nova-closure014/`; they are not production evidence and must not be represented as such. The controlled run demonstrates PostgreSQL snapshot behavior and end-to-end mechanics, not completeness or trustworthiness of any production database, source host, or real-world custodian.
+
+## Integrity Closure 016 — operational hardening
+
+### Database privilege separation
+
+The revised Compose topology uses a bootstrap-only PostgreSQL account, a `nova_migrator` owner account for Alembic, and a `nova_runtime` application account with DML privileges only. The API service receives only `RUNTIME_PASSWORD`; the one-shot migration service receives `MIGRATION_PASSWORD`. Role provisioning is performed by `scripts/provision-db-roles.sh` and `scripts/db-roles.sql`. Set three independent high-entropy values in the deployment environment: `POSTGRES_PASSWORD`, `MIGRATION_PASSWORD`, and `RUNTIME_PASSWORD`. Never reuse a value.
+
+**Volume transition warning:** the Compose volume is deliberately versioned as `nova-continuity-postgres-v2`. Existing `nova-postgres` data is not migrated, mounted, or deleted by this change. Provisioning is intended for a newly initialized v2 volume. Existing installations require a separately reviewed, backed-up ownership/role migration before cutover; do not point the new services at the legacy volume.
+
+### Non-root application
+
+The API image runs as UID/GID 10001 (`nova`). The workspace directory is created and owned by that account. Verify mounted volumes and any externally mounted paths are writable by UID 10001 before deployment.
+
+### Encrypted backups and restore
+
+`scripts/backup-postgres.sh` requires `age`, Docker Compose, `AGE_RECIPIENT`, `BACKUP_DIR`, and `RUNTIME_PASSWORD`. It produces a custom-format `pg_dump` encrypted to the offline age recipient and writes a SHA-256 sidecar. Store the age identity separately from the database host and backup destination. Protect backup directory permissions and retain copies off-host.
+
+`scripts/restore-postgres.sh` verifies the checksum, decrypts with an offline `AGE_IDENTITY`, and restores to an explicitly supplied `RESTORE_DATABASE_URL` using `pg_restore` without dropping existing objects. The target must be a newly prepared, empty isolated database. After restore, independently verify expected row counts, event/ledger replay, signer trust, and application behavior. This script is a procedure, not evidence that a recovery drill has passed. Record backup age, restore duration, RPO/RTO, and verification results for every drill.
+
+### Secrets and transport security
+
+The Compose configuration continues to consume deployment secrets through environment interpolation; this is not a secret-manager integration. Restrict host access, `.env` permissions, Docker daemon access, and process inspection. Use independent high-entropy credentials and rotate them under change control. API publication remains loopback-bound (`127.0.0.1:8000`); terminate TLS at a separately managed reverse proxy or ingress with valid certificates, strict TLS policy, and authenticated administrative access. No TLS proxy, certificate automation, managed secret store, or centralized alerting is provisioned by this closure.
+
+### Acceptance boundaries
+
+The PostgreSQL CI job checks that a runtime role cannot create schema objects. It is a narrow privilege regression test, not a full migration/restore acceptance. The Compose role-provisioning flow assumes a fresh v2 data volume. Production remains blocked until an existing-volume migration plan, an encrypted backup/restore drill with independently checked ledger replay, TLS ingress, production secret custody, monitoring/incident response, and documented RPO/RTO are evidenced.

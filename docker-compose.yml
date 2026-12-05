@@ -2,23 +2,50 @@ services:
   db:
     image: postgres:16-alpine
     environment:
-      POSTGRES_DB: nova
-      POSTGRES_USER: nova
+      POSTGRES_DB: postgres
+      POSTGRES_USER: nova_bootstrap
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
-      - nova-postgres:/var/lib/postgresql/data
+      - nova-postgres-v2:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U nova -d nova"]
+      test: ["CMD-SHELL", "pg_isready -U nova_bootstrap -d postgres"]
       interval: 5s
       timeout: 5s
       retries: 20
     restart: unless-stopped
 
+  provision:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "/scripts/provision-db-roles.sh"]
+    volumes:
+      - ./scripts:/scripts:ro
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      MIGRATION_PASSWORD: ${MIGRATION_PASSWORD:?Set MIGRATION_PASSWORD in .env}
+      RUNTIME_PASSWORD: ${RUNTIME_PASSWORD:?Set RUNTIME_PASSWORD in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  migrate:
+    build: .
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["alembic -c /app/alembic.ini upgrade head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://nova_migrator:${MIGRATION_PASSWORD}@db:5432/nova
+      ENV: production
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+    restart: "no"
+
   api:
     build: .
+    entrypoint: ["/app/scripts/api-entrypoint.sh"]
     environment:
-      DATABASE_URL: postgresql+psycopg://nova:${POSTGRES_PASSWORD}@db:5432/nova
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      DATABASE_URL: postgresql+psycopg://nova_runtime:${RUNTIME_PASSWORD}@db:5432/nova
+      POSTGRES_PASSWORD: ${RUNTIME_PASSWORD:?Set RUNTIME_PASSWORD in .env}
       ENV: production
       API_TOKENS: ${API_TOKENS:?Set API_TOKENS in .env}
       API_TOKEN_PRINCIPALS: ${API_TOKEN_PRINCIPALS:-{}}
@@ -34,9 +61,10 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
-  nova-postgres:
+  nova-postgres-v2:
+    name: nova-continuity-postgres-v2
