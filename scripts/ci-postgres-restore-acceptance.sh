@@ -20,11 +20,8 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export CI_TRUST_FILE="$work/ledger-trust.json"
 # Migrations are applied by the migration principal, never the runtime principal.
 DATABASE_URL="$DATABASE_URL" "$PYTHON" -m alembic upgrade head
-# Representative, non-empty source rows; event is explicitly classified as legacy.
+# Representative, non-empty receipt and file-event rows reference signed event fixtures.
 psql "$SOURCE_PSQL_URL" -v ON_ERROR_STOP=1 <<'SQL'
-INSERT INTO events (id, timestamp, name, payload, metadata) VALUES ('ci-restore-event-001', 1796472000, 'Recovery.CI.Fixture', '{"fixture":true}', '{"source":"ci-restore"}');
-INSERT INTO legacy_event_baselines (event_seq, event_id, classification)
-SELECT seq, id, 'pre-ledger-unsigned' FROM events WHERE id='ci-restore-event-001';
 INSERT INTO receipts (id, "eventId", status, details) VALUES ('ci-restore-receipt-001', 'ci-restore-event-001', 'accepted', 'CI restore fixture');
 INSERT INTO file_events (id, "eventId", path, timestamp) VALUES ('ci-restore-file-001', 'ci-restore-event-001', 'fixture/recovery.txt', 1796472000);
 SQL
@@ -41,7 +38,9 @@ key = SigningKey.generate()
 signer_id = "ci-restore-ephemeral-signer"
 engine = create_engine(os.environ["DATABASE_URL"].replace("postgresql://", "postgresql+psycopg://", 1))
 with Session(engine) as db:
-    append_event_with_ledger(db, {"id":"ci-restore-ledger-event-001", "timestamp":1796472001, "name":"Recovery.CI.SignedFixture", "payload":{"fixture":True,"purpose":"independent-replay"}, "metadata":{"source":"ci-restore"}}, LocalSigner(key.encode().hex()), signer_id=signer_id)
+    signer = LocalSigner(key.encode().hex())
+    append_event_with_ledger(db, {"id":"ci-restore-event-001", "timestamp":1796472000, "name":"Recovery.CI.Fixture", "payload":{"fixture":True}, "metadata":{"source":"ci-restore"}}, signer, signer_id=signer_id)
+    append_event_with_ledger(db, {"id":"ci-restore-ledger-event-001", "timestamp":1796472001, "name":"Recovery.CI.SignedFixture", "payload":{"fixture":True,"purpose":"independent-replay"}, "metadata":{"source":"ci-restore"}}, signer, signer_id=signer_id)
 Path(os.environ["CI_TRUST_FILE"]).write_text(json.dumps({"trusted_signer_public_keys":{signer_id:key.verify_key.encode().hex()},"signer_policies":{},"governance_recovery_public_keys":{},"governance_recovery_threshold":None}, sort_keys=True))
 engine.dispose()
 PYLEDGER
