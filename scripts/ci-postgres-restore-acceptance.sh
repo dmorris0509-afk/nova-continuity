@@ -24,6 +24,8 @@ SELECT seq, id, 'pre-ledger-unsigned' FROM events WHERE id='ci-restore-event-001
 INSERT INTO receipts (id, "eventId", status, details) VALUES ('ci-restore-receipt-001', 'ci-restore-event-001', 'accepted', 'CI restore fixture');
 INSERT INTO file_events (id, "eventId", path, timestamp) VALUES ('ci-restore-file-001', 'ci-restore-event-001', 'fixture/recovery.txt', 1796472000);
 SQL
+# Ensure runtime can read all objects created by this migration set, including the migration table.
+psql -h localhost -U postgres -d nova_test -v ON_ERROR_STOP=1 -c 'GRANT USAGE ON SCHEMA public TO nova_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA public TO nova_runtime; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO nova_runtime'
 # Dump using the restricted runtime principal, then encrypt with an ephemeral CI-only age key.
 PGPASSWORD="$RUNTIME_PASSWORD" pg_dump -h localhost -U nova_runtime -d nova_test -Fc > "$work/source.dump"
 age-keygen -o "$work/age-key" 2> "$work/age-keygen.log"
