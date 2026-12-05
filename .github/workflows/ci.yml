@@ -60,6 +60,7 @@ jobs:
           GRANT USAGE ON SCHEMA public TO nova_runtime;
           ALTER SCHEMA public OWNER TO nova_migrator;
           ALTER DEFAULT PRIVILEGES FOR ROLE nova_migrator IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO nova_runtime;
+          ALTER DEFAULT PRIVILEGES FOR ROLE nova_migrator IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO nova_runtime;
           CREATE TABLE public.runtime_probe (id integer primary key, value text);
           ALTER TABLE public.runtime_probe OWNER TO nova_migrator;
           GRANT SELECT, INSERT, UPDATE, DELETE ON public.runtime_probe TO nova_runtime;
@@ -68,3 +69,15 @@ jobs:
         env:
           TEST_POSTGRES_URL: postgresql+psycopg://nova_runtime:ci-runtime-password@localhost:5432/nova_test
         run: python -m pytest backend/tests/test_postgres_role_separation.py -q
+      - name: Verify encrypted PostgreSQL restore and evidence export
+        env:
+          PGPASSWORD: ci-bootstrap-password
+          MIGRATION_PASSWORD: ci-migration-password
+          RUNTIME_PASSWORD: ci-runtime-password
+          DATABASE_URL: postgresql+psycopg://nova_migrator:ci-migration-password@localhost:5432/nova_test
+          SOURCE_PSQL_URL: postgresql://nova_migrator:ci-migration-password@localhost:5432/nova_test
+          PYTHON: python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y age
+          bash scripts/ci-postgres-restore-acceptance.sh
