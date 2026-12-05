@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     ledger_signer_key: str | None = None
     ledger_signer_id: str | None = "local-dev"
     cors_origins: list[str] = []
+    api_auth_token: str | None = None
     env: str = "dev"
 
     class Config:

@@ -66,3 +66,49 @@ def test_http_transition_idempotency_and_ledger_verification(client, db_session)
     verified = client.get("/ledger/verify")
     assert verified.status_code == 200
     assert verified.json()["valid"] is True
+
+def test_api_rejects_missing_or_invalid_bearer_token(client):
+    from fastapi.testclient import TestClient
+    import backend.main as mainmod
+    with TestClient(mainmod.app) as unauthenticated:
+        response = unauthenticated.post("/events", json={"name":"unauthorized"})
+        assert response.status_code == 401
+    with TestClient(mainmod.app, headers={"Authorization":"Bearer wrong-token"}) as invalid:
+        response = invalid.post("/events", json={"name":"unauthorized"})
+        assert response.status_code == 401
+
+def test_file_policy_rejects_unsupported_extension_and_symlink_escape(client, tmp_path):
+    from pathlib import Path
+    import backend.main as mainmod
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not read", encoding="utf-8")
+    workspace = Path(mainmod.BASE_WORKSPACE)
+    link = workspace / "escape.txt"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable on this filesystem")
+    denied_ext = client.post("/file/save", json={"path":"notes.bin", "content":"x"})
+    assert denied_ext.status_code == 400
+    denied_link = client.post("/file/save", json={"path":"escape.txt", "content":"overwrite"})
+    assert denied_link.status_code == 400
+    assert outside.read_text(encoding="utf-8") == "do not read"
+
+def test_transition_accepts_idempotency_header(client, db_session):
+    db_session.add(Contract(id="header-contract", name="header widget", entity_type="widget", action="create", schema={"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}, version=1, active=True))
+    db_session.commit()
+    body = {"entity_type":"widget","action":"create","payload":{"x":8}}
+    first = client.post("/cse/transition", json=body, headers={"Idempotency-Key":"header-key"})
+    replay = client.post("/cse/transition", json=body, headers={"Idempotency-Key":"header-key"})
+    assert first.status_code == replay.status_code == 200
+    assert first.json()["event_id"] == replay.json()["event_id"]
+    mismatch = client.post("/cse/transition", json={**body,"idempotency_key":"other"}, headers={"Idempotency-Key":"header-key"})
+    assert mismatch.status_code == 422
+
+def test_production_mode_fails_closed_without_auth_configuration(client, monkeypatch):
+    from backend.config import settings
+    import backend.main as mainmod
+    monkeypatch.setattr(settings, "api_auth_token", None)
+    monkeypatch.setattr(settings, "env", "production")
+    response = client.get("/events")
+    assert response.status_code == 503

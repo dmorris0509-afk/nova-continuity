@@ -14,6 +14,8 @@ def configure_signer(monkeypatch, test_signing_key_hex):
     from backend.config import settings
     monkeypatch.setattr(settings, "ledger_signer_key", test_signing_key_hex)
     monkeypatch.setattr(settings, "ledger_signer_id", "test-signer")
+    monkeypatch.setattr(settings, "api_auth_token", "test-api-token")
+    monkeypatch.setattr(settings, "env", "test")
     original_execute = Session.execute
     def compatible_execute(self, statement, *args, **kwargs):
         if isinstance(statement, str):
@@ -44,6 +46,6 @@ def client(db_session):
     def override_get_db():
         yield db_session
     mainmod.app.dependency_overrides[get_db] = override_get_db
-    with TestClient(mainmod.app) as test_client:
+    with TestClient(mainmod.app, headers={"Authorization": "Bearer test-api-token"}) as test_client:
         yield test_client
     mainmod.app.dependency_overrides.clear()

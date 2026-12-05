@@ -50,7 +50,7 @@ def client(tmp_path, db_session):
     ws = tmp_path / "workspace"
     ws.mkdir()
     main.BASE_WORKSPACE = ws
-    with TestClient(main.app) as c:
+    with TestClient(main.app, headers={"Authorization": "Bearer test-api-token"}) as c:
         yield c
     main.app.dependency_overrides.clear()
 

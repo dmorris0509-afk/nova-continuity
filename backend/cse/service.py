@@ -1,10 +1,11 @@
 import time
 import uuid
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from jsonschema import validate, ValidationError
 from backend.contracts import Contract
 from backend.config import settings
-from backend.models import IdempotencyRecord, Event
+from backend.models import IdempotencyRecord, Event, LedgerRecord
 from backend.ledger.crypto import LocalSigner, canonical_json_bytes, sha256_hex
 from backend.ledger.append import append_event_with_ledger
 
@@ -40,6 +41,15 @@ def process_transition(db, transition):
         if idempotency_key:
             db.add(IdempotencyRecord(key=idempotency_key, request_hash=request_fingerprint, event_id=event_id))
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key:
+            concurrent = db.get(IdempotencyRecord, idempotency_key)
+            if concurrent and concurrent.request_hash == request_fingerprint:
+                original = db.execute(select(Event).where(Event.id == concurrent.event_id)).scalar_one()
+                ledger_seq = db.execute(select(LedgerRecord.seq).where(LedgerRecord.event_seq == original.seq)).scalar_one_or_none()
+                return {"event_seq": original.seq, "ledger_seq": ledger_seq, "event_id": original.id, "message": "concurrent duplicate; original event returned", "replayed": True}
+        raise ValueError("transition conflicts with an existing event or idempotency key")
     except Exception:
         db.rollback()
         raise

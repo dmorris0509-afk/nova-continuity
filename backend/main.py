@@ -1,9 +1,12 @@
 import uuid
 import time
+import os
+import tempfile
+import hmac
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, status, Depends
+from fastapi import FastAPI, HTTPException, status, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -47,6 +50,23 @@ ALLOWED_TEXT_EXTENSIONS = {
 }
 
 
+def require_api_key(authorization: str | None = Header(default=None)):
+    expected = settings.api_auth_token
+    if not expected:
+        if settings.env.lower() in {"prod", "production"}:
+            raise HTTPException(status_code=503, detail="API authentication is not configured")
+        return
+    supplied = authorization or ""
+    if not supplied.startswith("Bearer ") or not hmac.compare_digest(supplied[7:], expected):
+        raise HTTPException(status_code=401, detail="valid bearer token required", headers={"WWW-Authenticate": "Bearer"})
+
+
+def validate_text_path(path: str) -> None:
+    suffix = Path(path).suffix.lower()
+    if suffix not in ALLOWED_TEXT_EXTENSIONS:
+        raise ValueError("file extension is not allowed")
+
+
 def resolve_workspace_path(rel_path: str) -> Path:
     """Resolve a user-supplied relative path into the workspace.
 
@@ -59,7 +79,13 @@ def resolve_workspace_path(rel_path: str) -> Path:
     if ".." in p.parts:
         raise ValueError("path traversal not allowed")
 
-    candidate = (BASE_WORKSPACE / p).resolve()
+    raw_candidate = BASE_WORKSPACE / p
+    cursor = BASE_WORKSPACE
+    for part in p.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("symbolic links are not allowed in workspace paths")
+    candidate = raw_candidate.resolve()
     base_resolved = BASE_WORKSPACE.resolve()
     try:
         candidate.relative_to(base_resolved)
@@ -126,7 +152,7 @@ def event_exists_db(db: Session, event_id: str) -> bool:
 # --- Endpoints ---
 
 @app.post("/events", response_model=EventResponse)
-def create_event(body: EventCreate, db: Session = Depends(get_db)):
+def create_event(body: EventCreate, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     name = body.name
     parentId = body.parentId
 
@@ -150,13 +176,13 @@ def create_event(body: EventCreate, db: Session = Depends(get_db)):
 
 
 @app.get("/events", response_model=list[EventResponse])
-def list_events(db: Session = Depends(get_db)):
+def list_events(db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     rows = db.execute(select(Event).order_by(Event.timestamp.asc())).scalars().all()
     return [EventResponse(id=r.id, timestamp=r.timestamp, name=r.name, parentId=r.parentId) for r in rows]
 
 
 @app.get("/lineage/{event_id}", response_model=list[EventResponse])
-def get_lineage(event_id: str, db: Session = Depends(get_db)):
+def get_lineage(event_id: str, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     # Use a recursive CTE via raw SQL for portability
     query = text(
         """
@@ -181,7 +207,7 @@ def get_lineage(event_id: str, db: Session = Depends(get_db)):
 
 
 @app.post("/events/{event_id}/receipt", response_model=ReceiptResponse)
-def issue_receipt(event_id: str, body: ReceiptCreate = ReceiptCreate(), db: Session = Depends(get_db)):
+def issue_receipt(event_id: str, body: ReceiptCreate = ReceiptCreate(), db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     status_val = body.status
     details = body.details
 
@@ -201,98 +227,106 @@ def issue_receipt(event_id: str, body: ReceiptCreate = ReceiptCreate(), db: Sess
 
 
 @app.get("/receipts", response_model=list[ReceiptResponse])
-def list_receipts(db: Session = Depends(get_db)):
+def list_receipts(db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     rows = db.execute(select(Receipt)).scalars().all()
     return [ReceiptResponse(id=r.id, eventId=r.eventId, status=r.status, details=r.details) for r in rows]
 
 
 @app.post("/file/open", response_model=FileOpenResponse)
-def open_file(body: FileOpenRequest, db: Session = Depends(get_db)):
-    path = body.path
-
-    # restrict path to workspace
+def open_file(body: FileOpenRequest, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     try:
-        resolved = resolve_workspace_path(path)
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-
-    timestamp = int(time.time())
-    event_id = str(uuid.uuid4())
-
-    # store relative path in DB for portability
-    rel_path = Path(path).as_posix()
-
-    ev = Event(id=event_id, timestamp=timestamp, name="File.Opened", parentId=None)
-    fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=rel_path, timestamp=timestamp)
-
-    db.add(ev)
-    db.add(fe)
-    db.commit()
-
+        validate_text_path(body.path)
+        resolved = resolve_workspace_path(body.path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     content = ""
     if resolved.exists():
         try:
-            with open(resolved, "r", encoding="utf-8") as f:
-                content = f.read()
-        except UnicodeDecodeError:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="file is not valid UTF-8 text")
-
+            if not resolved.is_file() or resolved.is_symlink():
+                raise HTTPException(status_code=400, detail="path must identify a regular file")
+            if resolved.stat().st_size > MAX_FILE_SIZE:
+                raise HTTPException(status_code=413, detail="file exceeds the 1 MB limit")
+            with resolved.open("r", encoding="utf-8") as handle:
+                content = handle.read(MAX_FILE_SIZE + 1)
+            if len(content.encode("utf-8")) > MAX_FILE_SIZE:
+                raise HTTPException(status_code=413, detail="file exceeds the 1 MB limit")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="file is not valid UTF-8 text") from exc
+    timestamp = int(time.time())
+    event_id = str(uuid.uuid4())
+    rel_path = Path(body.path).as_posix()
+    ev = Event(id=event_id, timestamp=timestamp, name="File.Opened", parentId=None)
+    fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=rel_path, timestamp=timestamp)
+    try:
+        db.add_all([ev, fe])
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return FileOpenResponse(eventId=event_id, path=rel_path, content=content)
 
 
 @app.post("/file/save", response_model=FileSaveResponse)
-def save_file(body: FileSaveRequest, db: Session = Depends(get_db)):
-    path = body.path
-    content = body.content
-
+def save_file(body: FileSaveRequest, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     try:
-        resolved = resolve_workspace_path(path)
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-
-    # enforce size limit
-    content_bytes = content.encode("utf-8")
+        validate_text_path(body.path)
+        resolved = resolve_workspace_path(body.path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    content_bytes = body.content.encode("utf-8")
     if len(content_bytes) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="file content too large")
-
-    # optional: check extension and content type
-    ext = Path(path).suffix.lower()
-    if ext and ext not in ALLOWED_TEXT_EXTENSIONS:
-        # allow unknown extensions but attempt to ensure text
-        try:
-            content_bytes.decode("utf-8")
-        except Exception:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="binary files are not allowed")
-
-    timestamp = int(time.time())
-
-    # write file (ensure parents exist)
+        raise HTTPException(status_code=413, detail="file content too large")
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    with open(resolved, "w", encoding="utf-8") as f:
-        f.write(content)
-
-    # find latest file event for this path
-    last = db.execute(
-        select(FileEvent).where(FileEvent.path == Path(path).as_posix()).order_by(FileEvent.timestamp.desc()).limit(1)
-    ).scalars().first()
-
-    parent_id = last.eventId if last else None
-
-    event_id = str(uuid.uuid4())
-    ev = Event(id=event_id, timestamp=timestamp, name="File.Saved", parentId=parent_id)
-    fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=Path(path).as_posix(), timestamp=timestamp)
-
-    db.add(ev)
-    db.add(fe)
-    db.commit()
-
-    return FileSaveResponse(eventId=event_id, path=Path(path).as_posix(), status="saved", parentId=parent_id)
+    # Re-resolve after directory creation; reject symlink targets and non-regular existing files.
+    try:
+        resolved = resolve_workspace_path(body.path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if resolved.exists() and (resolved.is_symlink() or not resolved.is_file()):
+        raise HTTPException(status_code=400, detail="target must be a regular file, not a symlink")
+    previous_bytes = resolved.read_bytes() if resolved.exists() else None
+    fd, temp_name = tempfile.mkstemp(prefix=".nova-", dir=str(resolved.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, resolved)
+        timestamp = int(time.time())
+        last = db.execute(select(FileEvent).where(FileEvent.path == Path(body.path).as_posix()).order_by(FileEvent.timestamp.desc()).limit(1)).scalars().first()
+        parent_id = last.eventId if last else None
+        event_id = str(uuid.uuid4())
+        ev = Event(id=event_id, timestamp=timestamp, name="File.Saved", parentId=parent_id)
+        fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=Path(body.path).as_posix(), timestamp=timestamp)
+        db.add_all([ev, fe])
+        db.commit()
+    except Exception:
+        db.rollback()
+        if previous_bytes is None:
+            resolved.unlink(missing_ok=True)
+        else:
+            restore_fd, restore_name = tempfile.mkstemp(prefix=".nova-restore-", dir=str(resolved.parent))
+            with os.fdopen(restore_fd, "wb") as restore:
+                restore.write(previous_bytes)
+                restore.flush()
+                os.fsync(restore.fileno())
+            os.replace(restore_name, resolved)
+        raise
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return FileSaveResponse(eventId=event_id, path=Path(body.path).as_posix(), status="saved", parentId=parent_id)
 
 
 @app.post("/cse/transition")
-def create_transition(body: TransitionRequest, db: Session = Depends(get_db)):
+def create_transition(body: TransitionRequest, db: Session = Depends(get_db), _auth: None = Depends(require_api_key), idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     try:
-        return process_transition(db, body.dict(exclude_none=True))
+        transition = body.dict(exclude_none=True)
+        if idempotency_key:
+            if transition.get("idempotency_key") and transition["idempotency_key"] != idempotency_key:
+                raise ValueError("body and Idempotency-Key header do not match")
+            transition["idempotency_key"] = idempotency_key
+        return process_transition(db, transition)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -302,7 +336,7 @@ def create_transition(body: TransitionRequest, db: Session = Depends(get_db)):
 
 
 @app.get("/ledger/verify")
-def ledger_verify(db: Session = Depends(get_db)):
+def ledger_verify(db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
     if not settings.ledger_signer_key:
         raise HTTPException(status_code=503, detail="ledger verification key is not configured")
     try:
