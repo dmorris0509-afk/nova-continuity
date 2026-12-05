@@ -175,6 +175,22 @@ class GovernanceRootRecoveryRequest(BaseModel):
     recovery_signatures: dict[str, str] = Field(...)
 
 
+class GovernanceEvidenceAttestationRequest(BaseModel):
+    attestation_id: str = Field(..., min_length=8, max_length=200)
+    attestation_type: str = Field(..., regex="^(custody-ceremony|custodian-independence|recovery-approval|deployment-verification)$")
+    subject: str = Field(..., min_length=3, max_length=300)
+    evidence_reference: str = Field(..., min_length=3, max_length=500)
+    evidence_sha256: str = Field(..., regex="^[0-9a-fA-F]{64}$")
+    assertion: str = Field(..., min_length=20, max_length=4000)
+    verification_method: str = Field(..., min_length=3, max_length=1000)
+    observed_at: int
+    issued_at: int
+    expires_at: int
+    deployment_commit: str | None = Field(default=None, max_length=64)
+    configuration_sha256: str | None = Field(default=None, regex="^[0-9a-fA-F]{64}$")
+    recovery_signatures: dict[str, str] = Field(...)
+
+
 class SignerTrustChangeRequest(BaseModel):
     authorization_id: str = Field(..., min_length=8, max_length=200)
     signer_id: str = Field(..., min_length=1, max_length=200)
@@ -634,6 +650,69 @@ def record_governance_root_recovery(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"status": "successor-authorized-not-deployed", "recovery_id": body.recovery_id,
         "new_key_fingerprint_sha256": payload["new_key_fingerprint_sha256"], "actor_id": actor_id}
+
+
+@app.post("/governance/evidence-attestations")
+def record_governance_evidence_attestation(
+    body: GovernanceEvidenceAttestationRequest,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+    _auth: None = Depends(require_scope("signers:admin")),
+):
+    """Record externally backed governance evidence with a distinct-custodian quorum."""
+    from backend.ledger.crypto import canonical_json_bytes, sha256_hex
+    from backend.ledger.trust import verify_governance_recovery_quorum
+    now = int(time.time())
+    if body.expires_at <= body.issued_at or body.expires_at - body.issued_at > 86400 or body.issued_at > now + 300 or body.expires_at < now:
+        raise HTTPException(status_code=422, detail="attestation authorization is expired or outside the permitted 24-hour validity window")
+    if body.observed_at > now + 300:
+        raise HTTPException(status_code=422, detail="evidence observation time cannot be materially in the future")
+    if body.deployment_commit and not __import__("re").fullmatch(r"[0-9a-fA-F]{40,64}", body.deployment_commit):
+        raise HTTPException(status_code=422, detail="deployment_commit must be a full hexadecimal commit identifier")
+    fields = {key: value for key, value in body.dict().items() if key != "recovery_signatures"}
+    quorum_ok, quorum_error = verify_governance_recovery_quorum(settings.governance_recovery_public_keys,
+        settings.governance_recovery_threshold, fields, body.recovery_signatures)
+    if not quorum_ok:
+        raise HTTPException(status_code=403, detail=quorum_error)
+    from backend.ledger.append import lock_ledger_append
+    lock_ledger_append(db)
+    existing = db.execute(select(Event).where(Event.name == "Governance.EvidenceAttested")).scalars().all()
+    if any((event.payload or {}).get("attestation_id") == body.attestation_id for event in existing):
+        raise HTTPException(status_code=409, detail="governance attestation ID has already been consumed")
+    token = (authorization or "")[7:] if (authorization or "").startswith("Bearer ") else ""
+    actor_id = settings.api_token_principals.get(token)
+    if not actor_id:
+        raise HTTPException(status_code=403, detail="administrative token has no attributable principal identity")
+    payload = {**fields, "recovery_signatures": body.recovery_signatures,
+        "evidence_sha256": body.evidence_sha256.lower(),
+        "configuration_sha256": body.configuration_sha256.lower() if body.configuration_sha256 else None,
+        "recovery_threshold": settings.governance_recovery_threshold,
+        "configured_custodian_ids": sorted(settings.governance_recovery_public_keys),
+        "submitted_custodian_ids": sorted(body.recovery_signatures),
+        "evidence_reference_sha256": sha256_hex(body.evidence_reference.encode("utf-8")),
+        "actor_id": actor_id,
+        "attestation_semantics": "custodian-quorum-attested; evidence-content-not-independently-fetched-or-verified"}
+    try:
+        event_id = str(uuid.uuid4())
+        append_api_event(db, event_id, "Governance.EvidenceAttested", now, payload,
+            metadata={"source": "api.governance-evidence-attestation", "evidence_type": body.attestation_type,
+                      "evidence_sha256": body.evidence_sha256.lower()})
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"event_id": event_id, "status": "recorded", "attestation_id": body.attestation_id,
+        "attestation_type": body.attestation_type, "evidence_sha256": body.evidence_sha256.lower(),
+        "actor_id": actor_id, "custodian_quorum": f"{len(body.recovery_signatures)}/{settings.governance_recovery_threshold}",
+        "attestation_semantics": payload["attestation_semantics"]}
+
+
+@app.get("/governance/evidence-attestations")
+def list_governance_evidence_attestations(db: Session = Depends(get_db), _auth: None = Depends(require_scope("ledger:verify"))):
+    from backend.ledger.verify import verify_ledger
+    rows = db.execute(select(Event).where(Event.name == "Governance.EvidenceAttested").order_by(Event.seq.asc())).scalars().all()
+    ledger_result = verify_ledger(db, settings.trusted_signer_public_keys, settings.signer_policies)
+    return {"ledger_valid": ledger_result.get("valid", False), "ledger_status": ledger_result,
+        "attestations": [{"event_id": row.id, "event_seq": row.seq, "payload": row.payload} for row in rows]}
 
 
 @app.get("/governance/root-rotations")

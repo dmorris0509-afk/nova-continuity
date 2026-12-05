@@ -326,3 +326,81 @@ def test_legacy_root_rotation_without_recovery_signatures_remains_reconstructabl
         "activation_stage": "authorized-not-deployed"})
     assert verify_governance_root_rotation_chain([event], root.verify_key.encode().hex(),
         root.verify_key.encode().hex()) == (True, "successor authorized; deployment pending")
+
+
+def _governance_evidence_request(custodians, **overrides):
+    now = int(time.time())
+    body = {
+        "attestation_id": "gov-evidence-attestation-0001",
+        "attestation_type": "custody-ceremony",
+        "subject": "Governance root bootstrap custody ceremony",
+        "evidence_reference": "vault://governance-register/ceremony-2026-12-05",
+        "evidence_sha256": "a" * 64,
+        "assertion": "Custodians reviewed and recorded the governance bootstrap public-key fingerprint.",
+        "verification_method": "Independent second-channel fingerprint comparison and signed custody minutes.",
+        "observed_at": now - 30, "issued_at": now - 5, "expires_at": now + 600,
+        "deployment_commit": "6f69a1f42a758e5abc11e420c3ce03c1051fb79f",
+        "configuration_sha256": "b" * 64,
+    }
+    body.update(overrides)
+    body["recovery_signatures"] = {
+        name: key.sign(canonical_json_bytes(body)).signature.hex()
+        for name, key in list(custodians.items())[:2]
+    }
+    return body
+
+
+def test_governance_evidence_attestation_records_quorum_and_ledger_evidence(client, db_session, monkeypatch):
+    from backend.config import settings
+    from backend.ledger.verify import verify_ledger
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    monkeypatch.setattr(settings, "governance_recovery_public_keys", {name: key.verify_key.encode().hex() for name, key in custodians.items()})
+    monkeypatch.setattr(settings, "governance_recovery_threshold", 2)
+    admin_token = "admin-token-governance-evidence"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:evidence-steward"})
+    body = _governance_evidence_request(custodians)
+    response = client.post("/governance/evidence-attestations", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "recorded" and result["custodian_quorum"] == "2/2"
+    assert "not-independently-fetched-or-verified" in result["attestation_semantics"]
+    assert verify_ledger(db_session, settings.trusted_signer_public_keys, settings.signer_policies)["valid"] is True
+    listing = client.get("/governance/evidence-attestations", headers={"Authorization": "Bearer test-api-token"})
+    assert listing.status_code == 200 and listing.json()["ledger_valid"] is True
+    assert listing.json()["attestations"][0]["payload"]["actor_id"] == "operator:evidence-steward"
+
+
+def test_governance_evidence_attestation_rejects_insufficient_quorum(client, monkeypatch):
+    from backend.config import settings
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    monkeypatch.setattr(settings, "governance_recovery_public_keys", {name: key.verify_key.encode().hex() for name, key in custodians.items()})
+    monkeypatch.setattr(settings, "governance_recovery_threshold", 2)
+    admin_token = "admin-token-governance-evidence-insufficient"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:evidence-steward"})
+    body = _governance_evidence_request(custodians)
+    body["recovery_signatures"] = {"custodian-0": custodians["custodian-0"].sign(canonical_json_bytes({k: v for k, v in body.items() if k != "recovery_signatures"})).signature.hex()}
+    response = client.post("/governance/evidence-attestations", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
+    assert response.status_code == 403 and "quorum not met" in response.text
+
+
+def test_governance_evidence_attestation_rejects_duplicate_id_and_expired_window(client, monkeypatch):
+    from backend.config import settings
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    monkeypatch.setattr(settings, "governance_recovery_public_keys", {name: key.verify_key.encode().hex() for name, key in custodians.items()})
+    monkeypatch.setattr(settings, "governance_recovery_threshold", 2)
+    admin_token = "admin-token-governance-evidence-duplicate"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:evidence-steward"})
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    body = _governance_evidence_request(custodians)
+    first = client.post("/governance/evidence-attestations", headers=headers, json=body)
+    assert first.status_code == 200, first.text
+    replay = client.post("/governance/evidence-attestations", headers=headers, json=body)
+    assert replay.status_code == 409
+    expired = _governance_evidence_request(custodians, attestation_id="gov-evidence-attestation-0002",
+        issued_at=int(time.time()) - 2000, expires_at=int(time.time()) - 1000)
+    expired["recovery_signatures"] = {name: key.sign(canonical_json_bytes({k: v for k, v in expired.items() if k != "recovery_signatures"})).signature.hex() for name, key in list(custodians.items())[:2]}
+    rejected = client.post("/governance/evidence-attestations", headers=headers, json=expired)
+    assert rejected.status_code == 422 and "expired" in rejected.text
