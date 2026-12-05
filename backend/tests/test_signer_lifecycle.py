@@ -166,3 +166,74 @@ def test_new_signer_enrollment_requires_independent_governance_signature(client,
     assert response.json()["evidence"]["authorization_stage"] == "pre-deployment"
     event = db_session.query(__import__("backend.models", fromlist=["Event"]).Event).filter_by(name="Signer.TrustEnrollmentAuthorized").one()
     assert event.payload["public_key_fingerprint_sha256"]
+
+
+def test_governance_root_rotation_chain_reconstructs_from_bootstrap_anchor(db_session):
+    from types import SimpleNamespace
+    from backend.ledger.trust import verify_governance_root_rotation_chain
+    root0, root1, root2 = SigningKey.generate(), SigningKey.generate(), SigningKey.generate()
+    def event(rotation_id, prior, successor, signer):
+        now = int(time.time())
+        body = {"rotation_id": rotation_id, "prior_public_key": prior, "new_public_key": successor,
+                "reason": "Scheduled root key replacement", "change_reference": rotation_id,
+                "issued_at": now - 1, "expires_at": now + 600}
+        signature = signer.sign(canonical_json_bytes(body)).signature.hex()
+        return SimpleNamespace(name="Governance.RootRotated", payload={**body, "governance_signature": signature})
+    events = [
+        event("root-rotation-0001", root0.verify_key.encode().hex(), root1.verify_key.encode().hex(), root0),
+        event("root-rotation-0002", root1.verify_key.encode().hex(), root2.verify_key.encode().hex(), root1),
+    ]
+    assert verify_governance_root_rotation_chain(events, root0.verify_key.encode().hex(), root2.verify_key.encode().hex()) == (True, None)
+    assert verify_governance_root_rotation_chain(events, root0.verify_key.encode().hex(), root1.verify_key.encode().hex())[0] is False
+    tampered = SimpleNamespace(name="Governance.RootRotated", payload={**events[0].payload, "new_public_key": root2.verify_key.encode().hex()})
+    assert verify_governance_root_rotation_chain([tampered], root0.verify_key.encode().hex(), root2.verify_key.encode().hex())[0] is False
+
+
+def test_governance_root_rotation_endpoint_records_only_current_root_signed_successor(client, db_session, monkeypatch):
+    from backend.config import settings
+    root = SigningKey.generate()
+    successor = SigningKey.generate()
+    admin_token = "admin-token-root-rotation"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:root-custodian"})
+    monkeypatch.setattr(settings, "governance_bootstrap_public_key", root.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "governance_authority_public_key", root.verify_key.encode().hex())
+    now = int(time.time())
+    body = {"rotation_id": "root-rotation-test-0001", "prior_public_key": root.verify_key.encode().hex(),
+            "new_public_key": successor.verify_key.encode().hex(), "reason": "Planned root key lifecycle rotation",
+            "change_reference": "GOV-ROT-001", "issued_at": now - 5, "expires_at": now + 600}
+    body["signature"] = root.sign(canonical_json_bytes(body)).signature.hex()
+    response = client.post("/governance/root-rotations", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "successor-authorized-not-deployed"
+    listing = client.get("/governance/root-rotations", headers={"Authorization": "Bearer test-api-token"})
+    assert listing.status_code == 200 and listing.json()["valid"] is True
+    assert listing.json()["reason"] == "successor authorized; deployment pending"
+    assert listing.json()["rotations"][0]["payload"]["new_public_key"] == successor.verify_key.encode().hex()
+
+
+def test_governance_root_rotation_allows_next_rotation_after_successor_deployment(client, monkeypatch):
+    from backend.config import settings
+    root0, root1, root2 = SigningKey.generate(), SigningKey.generate(), SigningKey.generate()
+    admin_token = "admin-token-sequential-root-rotation"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:root-custodian"})
+    monkeypatch.setattr(settings, "governance_bootstrap_public_key", root0.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "governance_authority_public_key", root0.verify_key.encode().hex())
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    def submit(rotation_id, prior, successor, key):
+        now = int(time.time())
+        body = {"rotation_id": rotation_id, "prior_public_key": prior.verify_key.encode().hex(),
+                "new_public_key": successor.verify_key.encode().hex(), "reason": "Scheduled root replacement ceremony",
+                "change_reference": rotation_id, "issued_at": now - 1, "expires_at": now + 600}
+        body["signature"] = key.sign(canonical_json_bytes(body)).signature.hex()
+        return client.post("/governance/root-rotations", headers=headers, json=body)
+    first = submit("root-rotation-seq-0001", root0, root1, root0)
+    assert first.status_code == 200, first.text
+    # Simulate separately reviewed deployment of the successor public key.
+    monkeypatch.setattr(settings, "governance_authority_public_key", root1.verify_key.encode().hex())
+    second = submit("root-rotation-seq-0002", root1, root2, root1)
+    assert second.status_code == 200, second.text
+    listing = client.get("/governance/root-rotations", headers={"Authorization": "Bearer test-api-token"})
+    assert listing.json()["valid"] is True
+    assert len(listing.json()["rotations"]) == 2

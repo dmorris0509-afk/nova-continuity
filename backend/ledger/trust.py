@@ -38,3 +38,45 @@ def verify_governance_authorization(public_key_hex, authorization):
         return True
     except (BadSignatureError, ValueError, TypeError):
         return False
+
+
+def verify_governance_root_rotation_chain(events, bootstrap_public_key_hex, configured_current_public_key_hex):
+    """Replay sequential root rotations from an out-of-band bootstrap anchor."""
+    current = bootstrap_public_key_hex
+    configured_predecessor = bootstrap_public_key_hex
+    pending_deployment = False
+    seen_ids = set()
+    for event in events:
+        payload = event.payload or {}
+        if event.name != "Governance.RootRotated":
+            continue
+        rotation_id = payload.get("rotation_id")
+        if not rotation_id or rotation_id in seen_ids:
+            return False, "duplicate or missing governance rotation ID"
+        if payload.get("prior_public_key") != current:
+            return False, "governance root rotation chain prior-key mismatch"
+        authorization = {
+            "rotation_id": rotation_id,
+            "prior_public_key": payload.get("prior_public_key"),
+            "new_public_key": payload.get("new_public_key"),
+            "reason": payload.get("reason"),
+            "change_reference": payload.get("change_reference"),
+            "issued_at": payload.get("issued_at"),
+            "expires_at": payload.get("expires_at"),
+        }
+        if not verify_governance_authorization(current, {**authorization, "signature": payload.get("governance_signature")}):
+            return False, "governance root rotation signature invalid"
+        if not isinstance(authorization["new_public_key"], str) or len(authorization["new_public_key"]) != 64:
+            return False, "governance root rotation contains invalid next key"
+        try:
+            bytes.fromhex(authorization["new_public_key"])
+        except ValueError:
+            return False, "governance root rotation contains invalid next key"
+        seen_ids.add(rotation_id)
+        configured_predecessor = current
+        current = authorization["new_public_key"]
+        pending_deployment = payload.get("activation_stage") == "authorized-not-deployed"
+    if current != configured_current_public_key_hex:
+        if not (pending_deployment and configured_predecessor == configured_current_public_key_hex):
+            return False, "configured governance root does not match reconstructed rotation chain"
+    return True, ("successor authorized; deployment pending" if pending_deployment and configured_current_public_key_hex == configured_predecessor else None)

@@ -151,6 +151,17 @@ class FileSaveResponse(BaseModel):
     parentId: Optional[str] = None
 
 
+class GovernanceRootRotationRequest(BaseModel):
+    rotation_id: str = Field(..., min_length=8, max_length=200)
+    prior_public_key: str = Field(..., min_length=64, max_length=64)
+    new_public_key: str = Field(..., min_length=64, max_length=64)
+    reason: str = Field(..., min_length=8, max_length=2000)
+    change_reference: str = Field(..., min_length=1, max_length=200)
+    issued_at: int
+    expires_at: int
+    signature: str = Field(..., min_length=128, max_length=128)
+
+
 class SignerTrustChangeRequest(BaseModel):
     authorization_id: str = Field(..., min_length=8, max_length=200)
     signer_id: str = Field(..., min_length=1, max_length=200)
@@ -484,3 +495,72 @@ def list_signer_trust_changes(db: Session = Depends(get_db), _auth: None = Depen
     ).scalars().all()
     return [{"event_id": row.id, "event_seq": row.seq, "timestamp": row.timestamp, "payload": row.payload}
             for row in rows]
+
+
+@app.post("/governance/root-rotations")
+def record_governance_root_rotation(
+    body: GovernanceRootRotationRequest,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+    _auth: None = Depends(require_scope("signers:admin")),
+):
+    """Record a current-root-authorized successor; deploy the successor separately."""
+    from backend.ledger.crypto import sha256_hex
+    from backend.ledger.trust import verify_governance_authorization, verify_governance_root_rotation_chain
+    now = int(time.time())
+    bootstrap = settings.governance_bootstrap_public_key
+    current = settings.governance_authority_public_key
+    if not bootstrap or not current:
+        raise HTTPException(status_code=503, detail="governance bootstrap/current root is not configured")
+    rotations = db.execute(select(Event).where(Event.name == "Governance.RootRotated").order_by(Event.seq.asc())).scalars().all()
+    valid_chain, chain_error = verify_governance_root_rotation_chain(rotations, bootstrap, current)
+    if not valid_chain:
+        raise HTTPException(status_code=503, detail=chain_error)
+    if rotations and (rotations[-1].payload or {}).get("activation_stage") == "authorized-not-deployed" and (rotations[-1].payload or {}).get("new_public_key") != current:
+        raise HTTPException(status_code=409, detail="previous governance successor is authorized but not deployed")
+    if body.prior_public_key != current:
+        raise HTTPException(status_code=409, detail="rotation prior key does not match reconstructed current governance root")
+    if body.new_public_key == current or body.new_public_key == bootstrap:
+        raise HTTPException(status_code=422, detail="successor governance root must be a new distinct key")
+    try:
+        bytes.fromhex(body.new_public_key)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="successor governance key must be hexadecimal")
+    if body.expires_at <= body.issued_at or body.expires_at - body.issued_at > 86400 or body.issued_at > now + 300 or body.expires_at < now:
+        raise HTTPException(status_code=422, detail="root rotation authorization is expired or outside the permitted 24-hour validity window")
+    if not verify_governance_authorization(current, body.dict()):
+        raise HTTPException(status_code=403, detail="current governance root signature is invalid")
+    from backend.ledger.append import lock_ledger_append
+    lock_ledger_append(db)
+    if any((event.payload or {}).get("rotation_id") == body.rotation_id for event in rotations):
+        raise HTTPException(status_code=409, detail="governance rotation ID has already been consumed")
+    token = (authorization or "")[7:] if (authorization or "").startswith("Bearer ") else ""
+    actor_id = settings.api_token_principals.get(token)
+    if not actor_id:
+        raise HTTPException(status_code=403, detail="administrative token has no attributable principal identity")
+    payload = {
+        "rotation_id": body.rotation_id, "prior_public_key": body.prior_public_key,
+        "new_public_key": body.new_public_key, "reason": body.reason,
+        "change_reference": body.change_reference, "issued_at": body.issued_at,
+        "expires_at": body.expires_at, "governance_signature": body.signature,
+        "prior_key_fingerprint_sha256": sha256_hex(bytes.fromhex(body.prior_public_key)),
+        "new_key_fingerprint_sha256": sha256_hex(bytes.fromhex(body.new_public_key)),
+        "actor_id": actor_id, "activation_stage": "authorized-not-deployed",
+    }
+    try:
+        append_api_event(db, str(uuid.uuid4()), "Governance.RootRotated", now, payload,
+                         metadata={"source": "api.governance-root-rotation", "evidence_type": "root-successor-authorization"})
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"status": "successor-authorized-not-deployed", "rotation_id": body.rotation_id,
+            "new_key_fingerprint_sha256": payload["new_key_fingerprint_sha256"], "actor_id": actor_id}
+
+
+@app.get("/governance/root-rotations")
+def list_governance_root_rotations(db: Session = Depends(get_db), _auth: None = Depends(require_scope("ledger:verify"))):
+    rows = db.execute(select(Event).where(Event.name == "Governance.RootRotated").order_by(Event.seq.asc())).scalars().all()
+    valid, error = __import__("backend.ledger.trust", fromlist=["verify_governance_root_rotation_chain"]).verify_governance_root_rotation_chain(
+        rows, settings.governance_bootstrap_public_key, settings.governance_authority_public_key
+    ) if settings.governance_bootstrap_public_key and settings.governance_authority_public_key else (False, "governance root is not configured")
+    return {"valid": valid, "reason": error, "current_deployment_key_fingerprint_sha256": __import__("backend.ledger.crypto", fromlist=["sha256_hex"]).sha256_hex(bytes.fromhex(settings.governance_authority_public_key)) if settings.governance_authority_public_key else None, "rotations": [{"event_id": row.id, "event_seq": row.seq, "payload": row.payload} for row in rows]}

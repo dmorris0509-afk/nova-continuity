@@ -96,13 +96,46 @@ This is a post-deployment attestation, not proof that the claimed prior status w
 
 ## Independent governance authority for signer changes
 
-Signer enrollment, retirement, and revocation now require an Ed25519 authorization signed by a governance authority whose public key is configured separately as `GOVERNANCE_AUTHORITY_PUBLIC_KEY`. The corresponding private key is an offline/bootstrap authority credential: it must not be stored in this application, its container, the operational ledger signer environment, or the ordinary API-token configuration. Provision and rotate the public key through a separately reviewed deployment process. The governance public key must be controlled independently of the operational ledger signer.
+Signer enrollment, retirement, and revocation now require an Ed25519 authorization signed by a governance authority whose public key is configured separately as `GOVERNANCE_AUTHORITY_PUBLIC_KEY`. The corresponding private key is an offline/bootstrap authority credential: it must not be stored in this application, its container, the operational ledger signer environment, or the ordinary API-token configuration. Provision the initial key through the bootstrap ceremony below. The governance public key must be controlled independently of the operational ledger signer. Subsequent replacements are recorded as a sequential, old-root-signed rotation chain anchored to `GOVERNANCE_BOOTSTRAP_PUBLIC_KEY`.
 
 The authorization signs a canonical JSON object containing `authorization_id`, `signer_id`, the exact signer `public_key`, `prior_status`, `new_status`, `reason`, `change_reference`, `issued_at`, and `expires_at`. The signature is Ed25519 over the canonical JSON encoding of all fields except `signature`. Authorizations expire, have a maximum 24-hour validity interval, and each authorization ID may be consumed only once. Enrollment is represented by `prior_status: absent` and `new_status: active`; the signer key and active policy must already be deployed and match the signed authorization. Retirement and revocation require the prior signer key to match the signed key and the deployed policy to match the signed new status.
 
 The endpoint still requires an attributable `signers:admin` API principal to submit the authorization and attest the deployment. The independent governance signature is the authority evidence; the API principal is the deployment actor. The resulting receipt is appended to the operational signed ledger and preserves the governance signature, root-key fingerprint, authorization ID, exact signer-key fingerprint, state transition, validity window, reason, and change reference. The endpoint records evidence only; it does not mutate deployment configuration or activate a key. New enrollment uses `prior_status: absent` and records a pre-deployment authorization receipt; deploy the matching public key and active lifecycle status only after this authorization has been recorded. Retirement and revocation receipts are post-deployment attestations and require the deployed registry and status to match the root-signed authorization.
 
-This creates cryptographic separation between governance authorization and operational event signing, but it does not itself provide multi-party approval, hardware-backed root custody, root-key rotation ceremony, trusted external time, or an independent governance log. The root public key is still a bootstrap trust anchor: its initial provisioning and any replacement must be reviewed and evidenced out of band. Do not claim production-grade root custody from this implementation alone.
+This creates cryptographic separation between governance authorization and operational event signing, but it does not itself provide multi-party approval, hardware-backed root custody, trusted external time, or an independent governance log. The bootstrap public key remains the ultimate trust anchor and must be independently preserved. Do not claim production-grade root custody from this implementation alone.
+
+### Governance root bootstrap and rotation
+
+**Initial bootstrap ceremony**
+
+1. Generate the first governance Ed25519 keypair on a controlled offline workstation. Keep the private key in an offline custody boundary with owner-only file permissions; do not generate it on the application host.
+2. Independently record the public-key fingerprint, key ID, ceremony date, custodians, approval evidence, and recovery instructions in the organization's out-of-band governance register. Have the responsible authority verify the fingerprint through a second channel.
+3. Set both `GOVERNANCE_BOOTSTRAP_PUBLIC_KEY` and `GOVERNANCE_AUTHORITY_PUBLIC_KEY` to that public key for the initial deployment. The bootstrap value is immutable for this trust lineage. Protect the bootstrap fingerprint and the register through independent backups.
+4. Run deployment validation and preserve the configuration review, public-key fingerprint, custody record, and deployment evidence. A configuration file alone is not proof that the ceremony was authorized.
+
+**Successor rotation**
+
+1. Generate a new Ed25519 keypair offline. Preserve the successor private key in the same independent custody boundary; never place it on the application host.
+2. Prepare a rotation JSON object with exactly: `rotation_id`, `prior_public_key`, `new_public_key`, `reason`, `change_reference`, `issued_at`, and `expires_at`. The validity window must not exceed 24 hours.
+3. On the offline workstation, sign it using the CURRENT root private key:
+
+```sh
+python scripts/sign_governance_root_rotation.py \
+  --authorization root-rotation.json \
+  --current-root-private-key /secure/offline/current-root-private-key.hex
+```
+
+4. Submit the signed request to `POST /governance/root-rotations` using an attributable `signers:admin` operator identity. The service verifies the current key against the reconstructed chain from the bootstrap anchor and records a `Governance.RootRotated` event signed by the operational ledger signer. The response explicitly says `successor-authorized-not-deployed`; it does not activate the new root.
+5. Review `GET /governance/root-rotations`. Confirm the chain is valid and the successor fingerprint matches the offline ceremony record. Preserve the signed request, response, event ID, ledger verification, and approvals.
+6. Only after successful verification, deploy `GOVERNANCE_AUTHORITY_PUBLIC_KEY` as the successor. Keep `GOVERNANCE_BOOTSTRAP_PUBLIC_KEY` unchanged. Startup validation checks both keys are well-formed; `/governance/root-rotations` reconstructs the active key by replaying the signed chain.
+7. Verify the reconstructed chain after deployment. Do not delete prior rotation events or replace the bootstrap anchor to make a failed chain appear valid.
+
+**Compromise and recovery**
+
+- If the current root is suspected compromised, stop governance changes and preserve the repository, deployment configuration, signed authorizations, ledger, and backups. Do not trust new signatures from that root merely because they verify cryptographically.
+- A successor rotation signed by a compromised root cannot independently restore trust. Recovery requires an out-of-band authority decision anchored in the organization's independently protected bootstrap register and custodial evidence.
+- If the bootstrap private key is compromised or lost, the current implementation has no automatic cryptographic recovery path. A separately reviewed migration to a new trust lineage is required, with explicit human adjudication and preserved old-chain evidence. Never silently overwrite the bootstrap key.
+- The chain provides cryptographic continuity and tamper detection relative to the bootstrap public key; it does not prove that the bootstrap key was originally authorized, that custodians were uncompromised, or that event timestamps are externally trusted.
 
 ### Creating an offline governance authorization
 
