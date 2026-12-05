@@ -43,7 +43,7 @@ docker exec -i -e PGPASSWORD="$PGPASSWORD" "$pg_container" pg_restore --exit-on-
 # Compare relevant source and restored row counts.
 for table in events ledger legacy_event_baselines receipts file_events contracts idempotency_records; do
   source_count=$(psql "$SOURCE_PSQL_URL" -Atqc "SELECT count(*) FROM public.\"$table\"")
-  target_count=$(psql "$target_url" -Atqc "SELECT count(*) FROM public.\"$table\"")
+  target_count=$(psql "$target_cli_url" -Atqc "SELECT count(*) FROM public.\"$table\"")
   printf '%s source=%s restored=%s\n' "$table" "$source_count" "$target_count"
   test "$source_count" = "$target_count"
 done
