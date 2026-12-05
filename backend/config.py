@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     ledger_signer_id: str | None = "local-dev"
     trusted_signer_public_keys: dict[str, str] = {}
     signer_policies: dict[str, str] = {}
+    governance_authority_public_key: str | None = None
     cors_origins: list[str] = []
     api_auth_token: str | None = None
     api_tokens: dict[str, list[str]] = {}

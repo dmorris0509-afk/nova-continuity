@@ -92,6 +92,10 @@ def validate_production_configuration(config=settings):
         if signer_id and policies.get(signer_id) != "active":
             problems.append("LEDGER_SIGNER_ID must have active lifecycle status to sign")
 
+    governance_key = getattr(config, "governance_authority_public_key", None)
+    if not isinstance(governance_key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", governance_key):
+        problems.append("GOVERNANCE_AUTHORITY_PUBLIC_KEY must be a 32-byte Ed25519 public key encoded as 64 hexadecimal characters")
+
     database_url = getattr(config, "database_url", "")
     if not isinstance(database_url, str) or not database_url.startswith("postgresql+psycopg://"):
         problems.append("production DATABASE_URL must use the PostgreSQL psycopg driver")

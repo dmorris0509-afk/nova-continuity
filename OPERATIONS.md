@@ -93,3 +93,25 @@ Signer lifecycle status remains deployment configuration. After deploying a revi
 The endpoint only records a receipt when the signer exists in `TRUSTED_SIGNER_PUBLIC_KEYS` and the deployed lifecycle policy already equals the requested new status. It does not deploy or mutate configuration. The receipt is appended as `Signer.TrustPolicyChanged` through the signed event ledger and includes the signer public-key SHA-256 fingerprint, prior status as attested by the operator, new status observed in deployed configuration, reason, change reference, and principal ID. `GET /signers/trust-changes` lists these receipts; its output is backed by normal ledger verification.
 
 This is a post-deployment attestation, not proof that the claimed prior status was historically active, not an approval workflow, and not an independently timestamped external authorization. Preserve the source change ticket, deployment logs, reviewed configuration diff, and before/after verification output alongside the ledger receipt. The active ledger signer signs the receipt; therefore the active signer and its custody must be independent of the signer whose status is being changed. No schema migration is required.
+
+## Independent governance authority for signer changes
+
+Signer enrollment, retirement, and revocation now require an Ed25519 authorization signed by a governance authority whose public key is configured separately as `GOVERNANCE_AUTHORITY_PUBLIC_KEY`. The corresponding private key is an offline/bootstrap authority credential: it must not be stored in this application, its container, the operational ledger signer environment, or the ordinary API-token configuration. Provision and rotate the public key through a separately reviewed deployment process. The governance public key must be controlled independently of the operational ledger signer.
+
+The authorization signs a canonical JSON object containing `authorization_id`, `signer_id`, the exact signer `public_key`, `prior_status`, `new_status`, `reason`, `change_reference`, `issued_at`, and `expires_at`. The signature is Ed25519 over the canonical JSON encoding of all fields except `signature`. Authorizations expire, have a maximum 24-hour validity interval, and each authorization ID may be consumed only once. Enrollment is represented by `prior_status: absent` and `new_status: active`; the signer key and active policy must already be deployed and match the signed authorization. Retirement and revocation require the prior signer key to match the signed key and the deployed policy to match the signed new status.
+
+The endpoint still requires an attributable `signers:admin` API principal to submit the authorization and attest the deployment. The independent governance signature is the authority evidence; the API principal is the deployment actor. The resulting receipt is appended to the operational signed ledger and preserves the governance signature, root-key fingerprint, authorization ID, exact signer-key fingerprint, state transition, validity window, reason, and change reference. The endpoint records evidence only; it does not mutate deployment configuration or activate a key. New enrollment uses `prior_status: absent` and records a pre-deployment authorization receipt; deploy the matching public key and active lifecycle status only after this authorization has been recorded. Retirement and revocation receipts are post-deployment attestations and require the deployed registry and status to match the root-signed authorization.
+
+This creates cryptographic separation between governance authorization and operational event signing, but it does not itself provide multi-party approval, hardware-backed root custody, root-key rotation ceremony, trusted external time, or an independent governance log. The root public key is still a bootstrap trust anchor: its initial provisioning and any replacement must be reviewed and evidenced out of band. Do not claim production-grade root custody from this implementation alone.
+
+### Creating an offline governance authorization
+
+Prepare a JSON file containing exactly the unsigned authorization fields listed above. On a controlled offline workstation, store the governance private key in a file readable only by its owner (`chmod 600 governance-private-key.hex`) and run:
+
+```sh
+python scripts/sign_governance_authorization.py \\
+  --authorization signer-change.json \\
+  --private-key /secure/offline/governance-private-key.hex
+```
+
+The tool prints the signed request JSON. Transfer only that signed request to the authorized deployment operator/API workflow. Never copy the private-key file to the application host, repository, container, or API environment. Independently compare the derived public key with the deployed `GOVERNANCE_AUTHORITY_PUBLIC_KEY` before issuing authorizations.

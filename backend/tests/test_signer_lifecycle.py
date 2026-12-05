@@ -1,5 +1,7 @@
+import time
 import pytest
 from nacl.signing import SigningKey
+from backend.ledger.crypto import canonical_json_bytes
 
 from backend.ledger.append import append_event_with_ledger
 from backend.ledger.crypto import LocalSigner
@@ -70,47 +72,97 @@ def test_unknown_signer_lifecycle_status_is_not_accepted(db_session):
     assert result["reason"] == "invalid signer lifecycle policy"
 
 
-def test_signed_trust_change_receipt_is_attributable_and_verifiable(client, db_session, test_signing_key_hex, monkeypatch):
+def _governance_authorization(root_key, **overrides):
+    now = int(time.time())
+    body = {
+        "authorization_id": "gov-auth-closure007-0001",
+        "signer_id": "signer-to-retire",
+        "public_key": SigningKey.generate().verify_key.encode().hex(),
+        "prior_status": "active", "new_status": "retired",
+        "reason": "Scheduled key rotation completed", "change_reference": "CHG-007",
+        "issued_at": now - 5, "expires_at": now + 600,
+    }
+    body.update(overrides)
+    body["signature"] = root_key.sign(canonical_json_bytes(body)).signature.hex()
+    return body
+
+
+def test_root_authorized_trust_change_is_attributable_and_verifiable(client, db_session, monkeypatch):
     from backend.config import settings
-    from backend.ledger.crypto import LocalSigner
     from backend.ledger.verify import verify_ledger
 
+    root_key = SigningKey.generate()
     target_key = SigningKey.generate()
     target_id = "signer-to-retire"
     admin_token = "admin-token-for-signer-trust-change"
-    settings.api_tokens = {admin_token: ["signers:admin"]}
-    settings.api_token_principals = {admin_token: "operator:authorized-01"}
-    settings.trusted_signer_public_keys[target_id] = target_key.verify_key.encode().hex()
-    settings.signer_policies[target_id] = "retired"
-    response = client.post(
-        f"/signers/{target_id}/trust-changes",
-        headers={"Authorization": f"Bearer {admin_token}"},
-        json={"prior_status": "active", "new_status": "retired", "reason": "Scheduled key rotation completed", "change_reference": "CHG-005"},
-    )
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:authorized-01"})
+    monkeypatch.setattr(settings, "governance_authority_public_key", root_key.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "trusted_signer_public_keys", {"test-signer": settings.trusted_signer_public_keys["test-signer"], target_id: target_key.verify_key.encode().hex()})
+    monkeypatch.setattr(settings, "signer_policies", {"test-signer": "active", target_id: "retired"})
+    body = _governance_authorization(root_key, public_key=target_key.verify_key.encode().hex())
+    response = client.post(f"/signers/{target_id}/trust-changes", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
     assert response.status_code == 200, response.text
     evidence = response.json()["evidence"]
     assert evidence["actor_id"] == "operator:authorized-01"
-    assert evidence["new_status_observed"] == "retired"
-    assert evidence["public_key_fingerprint_sha256"]
-    verifier = verify_ledger(db_session, settings.trusted_signer_public_keys, settings.signer_policies)
-    assert verifier["valid"] is True
+    assert evidence["new_status"] == "retired"
+    assert evidence["governance_authority_public_key_fingerprint_sha256"]
+    assert verify_ledger(db_session, settings.trusted_signer_public_keys, settings.signer_policies)["valid"] is True
     listing = client.get("/signers/trust-changes", headers={"Authorization": "Bearer test-api-token"})
-    assert listing.status_code == 200
-    assert len(listing.json()) == 1
+    assert listing.status_code == 200 and len(listing.json()) == 1
 
 
-def test_trust_change_receipt_rejects_unapplied_configuration_change(client, monkeypatch):
+def test_operational_signer_cannot_self_authorize_trust_change(client, monkeypatch):
     from backend.config import settings
     target_key = SigningKey.generate()
-    target_id = "signer-config-not-updated"
-    admin_token = "admin-token-for-unapplied-change"
-    settings.api_tokens = {admin_token: ["signers:admin"]}
-    settings.api_token_principals = {admin_token: "operator:authorized-01"}
-    settings.trusted_signer_public_keys[target_id] = target_key.verify_key.encode().hex()
-    settings.signer_policies[target_id] = "active"
-    response = client.post(
-        f"/signers/{target_id}/trust-changes",
-        headers={"Authorization": f"Bearer {admin_token}"},
-        json={"prior_status": "active", "new_status": "retired", "reason": "Rotation completed successfully", "change_reference": "CHG-006"},
+    root_key = SigningKey.generate()
+    admin_token = "admin-token-self-authorization-test"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:authorized-01"})
+    monkeypatch.setattr(settings, "governance_authority_public_key", root_key.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "trusted_signer_public_keys", {"test-signer": settings.trusted_signer_public_keys["test-signer"], "signer-to-retire": target_key.verify_key.encode().hex()})
+    monkeypatch.setattr(settings, "signer_policies", {"test-signer": "active", "signer-to-retire": "retired"})
+    # Sign with the operational key, not the independently configured root key.
+    operational_key = SigningKey(bytes.fromhex(settings.ledger_signer_key))
+    body = _governance_authorization(operational_key, public_key=target_key.verify_key.encode().hex())
+    response = client.post("/signers/signer-to-retire/trust-changes", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
+    assert response.status_code == 403
+    assert "governance authority signature is invalid" in response.text
+
+
+def test_governance_authorization_cannot_be_replayed(client, db_session, monkeypatch):
+    from backend.config import settings
+    root_key = SigningKey.generate()
+    target_key = SigningKey.generate()
+    admin_token = "admin-token-replay-test"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:authorized-01"})
+    monkeypatch.setattr(settings, "governance_authority_public_key", root_key.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "trusted_signer_public_keys", {"test-signer": settings.trusted_signer_public_keys["test-signer"], "signer-to-retire": target_key.verify_key.encode().hex()})
+    monkeypatch.setattr(settings, "signer_policies", {"test-signer": "active", "signer-to-retire": "retired"})
+    body = _governance_authorization(root_key, public_key=target_key.verify_key.encode().hex())
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    first = client.post("/signers/signer-to-retire/trust-changes", headers=headers, json=body)
+    second = client.post("/signers/signer-to-retire/trust-changes", headers=headers, json=body)
+    assert first.status_code == 200
+    assert second.status_code == 409
+
+
+def test_new_signer_enrollment_requires_independent_governance_signature(client, db_session, monkeypatch):
+    from backend.config import settings
+    root_key = SigningKey.generate()
+    new_key = SigningKey.generate()
+    admin_token = "admin-token-enrollment-test"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:authorized-01"})
+    monkeypatch.setattr(settings, "governance_authority_public_key", root_key.verify_key.encode().hex())
+    body = _governance_authorization(
+        root_key, authorization_id="gov-auth-enroll-0001", signer_id="newly-enrolled-signer",
+        public_key=new_key.verify_key.encode().hex(), prior_status="absent", new_status="active",
     )
-    assert response.status_code == 409
+    response = client.post("/signers/newly-enrolled-signer/trust-changes",
+                           headers={"Authorization": f"Bearer {admin_token}"}, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["evidence"]["authorization_stage"] == "pre-deployment"
+    event = db_session.query(__import__("backend.models", fromlist=["Event"]).Event).filter_by(name="Signer.TrustEnrollmentAuthorized").one()
+    assert event.payload["public_key_fingerprint_sha256"]
