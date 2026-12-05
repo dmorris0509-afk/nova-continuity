@@ -191,3 +191,41 @@ Export the complete `events`, `ledger`, and `legacy_event_baselines` tables into
 The separately governed trust JSON must include `trusted_signer_public_keys`, `signer_policies`, `governance_recovery_public_keys`, and `governance_recovery_threshold`. Example invocation: `PYTHONPATH=. python scripts/verify_ledger_export.py ledger-export.json --trust independent-trust.json --output replay-report.json`. Exit codes are 0 for PASS, 1 for FAIL, and 2 for INCOMPLETE. A fully cryptographically valid export containing explicitly classified unsigned legacy events is INCOMPLETE, not PASS. Any missing/unclassified events, ledger gaps, hash mismatches, invalid/untrusted signatures, signer revocation, or attestation quorum/reconciliation failures produce FAIL.
 
 The verifier sorts ledger rows by their declared sequence and validates the sequence and hash chain; it does not treat JSON array presentation order as ledger order. It is independent of the application's verification endpoint but consumes an exported snapshot. Therefore the export's completeness and authenticity must be established through a separate acquisition/custody process; this tool cannot prove that the exporting database supplied every row, that the snapshot was taken atomically, or that trust anchors are authentic. Preserve the raw export, trust file, acquisition record, and generated report together under independent evidence custody. This replay does not establish physical custodian identity, key custody, trusted time, or assertion truth.
+
+### Authenticated evidence export and custody package (Closure 013)
+
+The export pipeline creates a read-only snapshot package containing `ledger-export.json` and a signed `manifest.json`. It uses a SQLAlchemy transaction to read `events`, `ledger`, and `legacy_event_baselines` in sequence order. PostgreSQL uses `REPEATABLE READ` and `SET TRANSACTION READ ONLY`, and records the PostgreSQL transaction snapshot token. SQLite uses one read transaction. Other dialects are labeled with a generic transaction strategy; no stronger isolation guarantee is claimed.
+
+The manifest binds the export SHA-256, byte length, record counts, explicit non-secret source ID, source dialect, snapshot strategy/token, acquisition timestamps, exporter version, and custody-signing public-key fingerprint. The manifest is signed with a separate Ed25519 custody key. This must not be the API operational signer or governance recovery key. Generate and retain the custody private key on an independently controlled offline workstation; protect it with owner-only permissions (`chmod 600`). Do not place it in the repository, application environment, container, or database host. The exporter refuses insecure key-file permissions, symlinks, and non-empty output directories.
+
+Example workflow (run from the remediation repository):
+
+```bash
+# On an offline custody workstation, generate a dedicated keypair.
+PYTHONPATH=. .venv311/bin/python -c 'from nacl.signing import SigningKey; k=SigningKey.generate(); print(k.encode().hex()); print(k.verify_key.encode().hex())'
+# Store the private-key hex in a protected file; record the public key out-of-band.
+chmod 600 /secure/offline/nova-evidence-custody.key
+
+# On the authorized source/export host, use a read-only database credential where available.
+PYTHONPATH=. .venv311/bin/python scripts/export_ledger_evidence.py \\
+  --database-url "$DATABASE_URL" \\
+  --source-id nova-prod-primary \\
+  --output-dir /secure/evidence/nova-export-001 \\
+  --custody-signing-key-file /secure/offline/nova-evidence-custody.key
+
+# On an independent verification host, verify package bytes and manifest signature.
+PYTHONPATH=. .venv311/bin/python scripts/verify_evidence_package.py \\
+  /secure/evidence/nova-export-001 \\
+  --trusted-custody-public-key <out-of-band-custody-public-key-hex>
+
+# Only after package verification succeeds, replay the ledger using the separate
+# operational and recovery trust anchors described in Closure 012.
+PYTHONPATH=. .venv311/bin/python scripts/verify_ledger_export.py \\
+  /secure/evidence/nova-export-001/ledger-export.json \\
+  --trust /secure/trust/independent-ledger-trust.json \\
+  --output /secure/evidence/nova-export-001/replay-report.json
+```
+
+The exporter never writes to source tables. It refuses to overwrite a non-empty destination. The package verifier requires the custody public key through an independent channel; trusting only the public key embedded in the manifest would not authenticate the package. The raw export, manifest, out-of-band public-key record, acquisition authorization, source identity record, package verification report, and replay report should be preserved together in independently controlled evidence storage. Use a read-only database role and a controlled host; the tool's SELECT-only behavior is not a substitute for database-level least privilege.
+
+Interpretation boundary: a valid package signature and matching digest establish that the supplied export bytes match a manifest signed by the holder of the corresponding custody private key. They do not prove that the source database is genuine, that the snapshot includes every intended row, that the acquisition host or operator is trustworthy, or that the signer is independent. PostgreSQL snapshot semantics are stronger than the generic fallback; SQLite's transaction is local and must not be described as a PostgreSQL-grade externally coordinated snapshot. Closure 013 provides authenticated package custody and reproducible integrity checks, not proof of source completeness or physical custody independence.
