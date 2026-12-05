@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     cors_origins: list[str] = []
     api_auth_token: str | None = None
     api_tokens: dict[str, list[str]] = {}
+    api_token_principals: dict[str, str] = {}
     env: str = "dev"
 
     class Config:

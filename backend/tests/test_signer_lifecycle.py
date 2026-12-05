@@ -68,3 +68,49 @@ def test_unknown_signer_lifecycle_status_is_not_accepted(db_session):
     )
     assert result["valid"] is False
     assert result["reason"] == "invalid signer lifecycle policy"
+
+
+def test_signed_trust_change_receipt_is_attributable_and_verifiable(client, db_session, test_signing_key_hex, monkeypatch):
+    from backend.config import settings
+    from backend.ledger.crypto import LocalSigner
+    from backend.ledger.verify import verify_ledger
+
+    target_key = SigningKey.generate()
+    target_id = "signer-to-retire"
+    admin_token = "admin-token-for-signer-trust-change"
+    settings.api_tokens = {admin_token: ["signers:admin"]}
+    settings.api_token_principals = {admin_token: "operator:authorized-01"}
+    settings.trusted_signer_public_keys[target_id] = target_key.verify_key.encode().hex()
+    settings.signer_policies[target_id] = "retired"
+    response = client.post(
+        f"/signers/{target_id}/trust-changes",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"prior_status": "active", "new_status": "retired", "reason": "Scheduled key rotation completed", "change_reference": "CHG-005"},
+    )
+    assert response.status_code == 200, response.text
+    evidence = response.json()["evidence"]
+    assert evidence["actor_id"] == "operator:authorized-01"
+    assert evidence["new_status_observed"] == "retired"
+    assert evidence["public_key_fingerprint_sha256"]
+    verifier = verify_ledger(db_session, settings.trusted_signer_public_keys, settings.signer_policies)
+    assert verifier["valid"] is True
+    listing = client.get("/signers/trust-changes", headers={"Authorization": "Bearer test-api-token"})
+    assert listing.status_code == 200
+    assert len(listing.json()) == 1
+
+
+def test_trust_change_receipt_rejects_unapplied_configuration_change(client, monkeypatch):
+    from backend.config import settings
+    target_key = SigningKey.generate()
+    target_id = "signer-config-not-updated"
+    admin_token = "admin-token-for-unapplied-change"
+    settings.api_tokens = {admin_token: ["signers:admin"]}
+    settings.api_token_principals = {admin_token: "operator:authorized-01"}
+    settings.trusted_signer_public_keys[target_id] = target_key.verify_key.encode().hex()
+    settings.signer_policies[target_id] = "active"
+    response = client.post(
+        f"/signers/{target_id}/trust-changes",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"prior_status": "active", "new_status": "retired", "reason": "Rotation completed successfully", "change_reference": "CHG-006"},
+    )
+    assert response.status_code == 409

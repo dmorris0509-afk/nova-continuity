@@ -84,3 +84,12 @@ The script creates a uniquely named acceptance contract and event, verifies idem
 - A successful verification requires every event to have a ledger record and every ledger record to pass sequence, chain, event-binding, and trusted-signature checks.
 - PostgreSQL ledger writes use a transaction-scoped advisory lock. This is a single-database serialization mechanism and a throughput tradeoff; it does not coordinate independent databases or regions.
 - Migration `20261205_02` is intentionally non-reversible because dropping its legacy classifications would erase provenance. Restore a tested backup and use a reviewed forward migration for rollback/recovery; do not run an automatic downgrade as a recovery plan.
+
+
+## Authorized signer trust-change evidence
+
+Signer lifecycle status remains deployment configuration. After deploying a reviewed `SIGNER_POLICIES` change, an operator can record a signed, attributable receipt through `POST /signers/{signer_id}/trust-changes`. The request requires the `signers:admin` scope, and the bearer token must map to a stable operator identity in `API_TOKEN_PRINCIPALS`. Production startup validation requires every administrative token to have exactly one such identity. Never use a person's display name alone when an organization has a durable operator or service-principal identifier.
+
+The endpoint only records a receipt when the signer exists in `TRUSTED_SIGNER_PUBLIC_KEYS` and the deployed lifecycle policy already equals the requested new status. It does not deploy or mutate configuration. The receipt is appended as `Signer.TrustPolicyChanged` through the signed event ledger and includes the signer public-key SHA-256 fingerprint, prior status as attested by the operator, new status observed in deployed configuration, reason, change reference, and principal ID. `GET /signers/trust-changes` lists these receipts; its output is backed by normal ledger verification.
+
+This is a post-deployment attestation, not proof that the claimed prior status was historically active, not an approval workflow, and not an independently timestamped external authorization. Preserve the source change ticket, deployment logs, reviewed configuration diff, and before/after verification output alongside the ledger receipt. The active ledger signer signs the receipt; therefore the active signer and its custody must be independent of the signer whose status is being changed. No schema migration is required.

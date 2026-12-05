@@ -151,6 +151,13 @@ class FileSaveResponse(BaseModel):
     parentId: Optional[str] = None
 
 
+class SignerTrustChangeRequest(BaseModel):
+    prior_status: str
+    new_status: str
+    reason: str = Field(..., min_length=8, max_length=2000)
+    change_reference: str = Field(..., min_length=1, max_length=200)
+
+
 def append_api_event(db: Session, event_id: str, name: str, timestamp: int, payload: dict, parent_id: str | None = None, metadata: dict | None = None, commit: bool = True):
     """Append API-originated events through the same trusted signed ledger path."""
     if not settings.ledger_signer_key:
@@ -393,3 +400,58 @@ def ledger_verify(db: Session = Depends(get_db), _auth: None = Depends(require_s
     if not settings.trusted_signer_public_keys:
         raise HTTPException(status_code=503, detail="trusted signer public-key registry is not configured")
     return verify_ledger(db, settings.trusted_signer_public_keys, settings.signer_policies)
+
+
+@app.post("/signers/{signer_id}/trust-changes")
+def record_signer_trust_change(
+    signer_id: str,
+    body: SignerTrustChangeRequest,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+    _auth: None = Depends(require_scope("signers:admin")),
+):
+    """Record a signed, attributable receipt after an external policy deployment."""
+    from backend.ledger.trust import VALID_SIGNER_STATUSES
+    token = (authorization or "")[7:] if (authorization or "").startswith("Bearer ") else ""
+    actor_id = settings.api_token_principals.get(token)
+    if not actor_id:
+        raise HTTPException(status_code=403, detail="administrative token has no attributable principal identity")
+    if signer_id not in settings.trusted_signer_public_keys:
+        raise HTTPException(status_code=404, detail="signer is not present in the trusted public-key registry")
+    if body.prior_status not in VALID_SIGNER_STATUSES or body.new_status not in VALID_SIGNER_STATUSES:
+        raise HTTPException(status_code=422, detail="unsupported signer lifecycle status")
+    allowed_transitions = {"active": {"retired", "revoked"}, "retired": {"revoked"}, "revoked": set()}
+    if body.new_status not in allowed_transitions[body.prior_status]:
+        raise HTTPException(status_code=422, detail="signer lifecycle transition is not permitted")
+    if settings.signer_policies.get(signer_id) != body.new_status:
+        raise HTTPException(status_code=409, detail="deployed SIGNER_POLICIES does not match the requested new status")
+    public_key = settings.trusted_signer_public_keys[signer_id]
+    from backend.ledger.crypto import sha256_hex
+    payload = {
+        "signer_id": signer_id,
+        "public_key_fingerprint_sha256": sha256_hex(bytes.fromhex(public_key)),
+        "prior_status_attested": body.prior_status,
+        "new_status_observed": body.new_status,
+        "reason": body.reason,
+        "change_reference": body.change_reference,
+        "actor_id": actor_id,
+    }
+    event_id = str(uuid.uuid4())
+    try:
+        append_api_event(
+            db, event_id, "Signer.TrustPolicyChanged", int(time.time()), payload,
+            metadata={"source": "api.signer-trust-change", "evidence_type": "post-deployment-attestation"},
+        )
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"event_id": event_id, "status": "recorded", "signer_id": signer_id, "actor_id": actor_id, "evidence": payload}
+
+
+@app.get("/signers/trust-changes")
+def list_signer_trust_changes(db: Session = Depends(get_db), _auth: None = Depends(require_scope("ledger:verify"))):
+    rows = db.execute(
+        select(Event).where(Event.name == "Signer.TrustPolicyChanged").order_by(Event.seq.asc())
+    ).scalars().all()
+    return [{"event_id": row.id, "event_seq": row.seq, "timestamp": row.timestamp, "payload": row.payload}
+            for row in rows]

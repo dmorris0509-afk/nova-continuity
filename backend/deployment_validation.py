@@ -7,7 +7,7 @@ from backend.ledger.trust import VALID_SIGNER_STATUSES
 
 _ALLOWED_SCOPES = {
     "events:read", "events:write", "receipts:read", "receipts:write",
-    "files:read", "files:write", "transitions:write", "ledger:verify",
+    "files:read", "files:write", "transitions:write", "ledger:verify", "signers:admin",
 }
 _PLACEHOLDER_MARKERS = ("replace_with", "changeme", "example", "placeholder", "your_")
 
@@ -43,6 +43,21 @@ def validate_production_configuration(config=settings):
             unknown = set(scopes) - _ALLOWED_SCOPES
             if unknown:
                 problems.append("API_TOKENS contains unsupported scope names")
+
+    principals = getattr(config, "api_token_principals", None) or {}
+    if not isinstance(principals, dict):
+        problems.append("API_TOKEN_PRINCIPALS must map administrative tokens to attributable principal IDs")
+    else:
+        for token, principal in principals.items():
+            if not isinstance(tokens, dict) or token not in tokens or "signers:admin" not in (tokens.get(token) or []):
+                problems.append("API_TOKEN_PRINCIPALS may only identify configured signers:admin tokens")
+                break
+            if not isinstance(principal, str) or not principal.strip() or len(principal) > 200:
+                problems.append("API_TOKEN_PRINCIPALS values must be non-empty attributable principal IDs")
+                break
+        admin_tokens = {token for token, scopes in tokens.items() if isinstance(scopes, list) and "signers:admin" in scopes} if isinstance(tokens, dict) else set()
+        if admin_tokens != set(principals):
+            problems.append("every signers:admin token must have exactly one API_TOKEN_PRINCIPALS identity")
 
     signer_key = getattr(config, "ledger_signer_key", None)
     signer_id = getattr(config, "ledger_signer_id", None)

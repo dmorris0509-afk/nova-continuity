@@ -11,6 +11,7 @@ def _valid_config():
     return SimpleNamespace(
         postgres_password="p" * 32,
         api_tokens={"t" * 40: ["events:read", "ledger:verify"]},
+        api_token_principals={},
         ledger_signer_key=signing.encode().hex(),
         ledger_signer_id="production-signer-01",
         trusted_signer_public_keys={"production-signer-01": signing.verify_key.encode().hex()},
@@ -52,3 +53,13 @@ def test_production_configuration_rejects_legacy_wildcard_auth_fallback():
     config.api_auth_token = "legacy-token-value"
     with pytest.raises(ValueError, match="API_AUTH_TOKEN compatibility fallback"):
         validate_production_configuration(config)
+
+
+def test_production_configuration_requires_identity_for_signer_admin_tokens():
+    config = _valid_config()
+    token = "a" * 40
+    config.api_tokens[token] = ["signers:admin"]
+    with pytest.raises(ValueError, match="every signers:admin token"):
+        validate_production_configuration(config)
+    config.api_token_principals = {token: "operator:darz"}
+    assert validate_production_configuration(config) is True
