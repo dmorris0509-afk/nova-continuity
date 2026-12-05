@@ -161,3 +161,23 @@ python scripts/sign_governance_authorization.py \\
 ```
 
 The tool prints the signed request JSON. Transfer only that signed request to the authorized deployment operator/API workflow. Never copy the private-key file to the application host, repository, container, or API environment. Independently compare the derived public key with the deployed `GOVERNANCE_AUTHORITY_PUBLIC_KEY` before issuing authorizations.
+
+### Independent offline verification of governance evidence (Closure 011)
+
+`scripts/verify_governance_evidence.py` independently checks an exported evidence-attestation bundle without calling the application API or mutating its database. The input bundle is either `{ "attestations": [{ "payload": <recorded-event-payload> }] }` or a single `{ "payload": <recorded-event-payload> }`. Export the exact `payload` object returned by `GET /governance/evidence-attestations`.
+
+The verifier requires a separate trust file, distributed and governed independently from the bundle:
+
+```json
+{
+  "recovery_public_keys": {
+    "custodian-a": "<64-character Ed25519 public-key hex>",
+    "custodian-b": "<64-character Ed25519 public-key hex>"
+  },
+  "recovery_threshold": 2
+}
+```
+
+Run it with `PYTHONPATH=. python scripts/verify_governance_evidence.py bundle.json --trust recovery-trust.json --evidence-root ./evidence --expected-commit <independently-established-commit> --expected-config-sha256 <independently-established-config-sha256> --output verification-report.json`. Evidence references must be relative paths beneath `--evidence-root`; the verifier rejects path traversal. Without evidence bytes, or without independently established deployment comparison values, the relevant checks are `UNVERIFIABLE`, not `PASS`. Exit codes are 0 for PASS, 1 for FAIL, and 2 for UNVERIFIABLE.
+
+The verifier checks the configured recovery-key uniqueness, Ed25519 quorum signatures over the original request fields, evidence-file SHA-256 when bytes are supplied, and deployment commit/configuration equality only when independent expected values are supplied. Reports are deterministic for identical inputs. Keep the trust file and external expected deployment values outside the attestation bundle's custody boundary; a self-supplied trust file is not an independent trust anchor. This tool does not establish real-world custodian identity, key custody, truth of assertions, trusted time, or the fact that a deployment was live. It verifies supplied artifacts and comparisons only.
