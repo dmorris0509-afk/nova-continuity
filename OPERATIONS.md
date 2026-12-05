@@ -27,7 +27,19 @@ The token-to-scope mapping is a JSON object in `API_TOKENS`. Keep tokens in a se
 Ledger verification uses `TRUSTED_SIGNER_PUBLIC_KEYS`, keyed by signer ID. Verification does not derive trust from the ledger row or the private signing key. To rotate, deploy the new public key under a new signer ID before signing with the corresponding private key. Keep old public keys available while historical records signed by them remain in the ledger. Removing an old key intentionally makes those historical records unverifiable. Version 3 cryptographically binds the signer ID to each new signature; earlier versions do not provide that attribution guarantee.
 
 ## Operational boundaries
-The Compose stack binds the API to loopback on port 8000 by default. Put a properly configured TLS reverse proxy in front before remote exposure. Back up PostgreSQL and signing keys independently. The filesystem and database cannot participate in one atomic transaction; file-save rollback is compensating behavior, not a distributed transaction. Complete a security review, backup/restore drill, and deployment-specific threat assessment before production use.
+The Compose stack binds the API to loopback on port 8000 by default. Put a properly configured TLS reverse proxy in front before remote exposure. Back up PostgreSQL and signing keys independently. The filesystem and database cannot participate in one atomic transaction; file-save rollback is compensating behavior, not a distributed transaction. A process crash after the file replacement but before the database commit can leave workspace bytes without a corresponding `File.Saved` event. A failed compensation returns HTTP 503 and explicitly identifies the affected workspace path as requiring manual reconciliation; it does not restore the file automatically.
+
+### File/database recovery boundary
+
+If a `/file/save` request returns a `manual reconciliation required` response, or the process/database fails during a save:
+
+1. Stop further writes to the affected workspace and preserve the current workspace directory and database as separate forensic copies. Do not overwrite either copy during investigation.
+2. Check database availability and run `/ledger/verify`. Preserve the complete result; an invalid result is not a reason to rewrite ledger history.
+3. Inspect the latest `FileEvent` records for the affected path and compare their event IDs with the corresponding signed `File.Saved` event payloads. This establishes the recorded history, not necessarily the bytes on disk at crash time.
+4. Compare the preserved workspace bytes with a known-good, time-matched workspace backup. If no reliable matching backup exists, the correct file contents cannot be reconstructed from the event record alone; obtain an authorized owner decision before restoring or recording a corrective change.
+5. After the authorized recovery, perform a new normal `/file/save` operation so the corrective state receives a new signed event. Preserve the incident copies and recovery decision alongside the operational evidence.
+
+A successful HTTP response and the compensating rollback tests do not prove crash consistency or atomicity across PostgreSQL and the filesystem. Complete a security review, backup/restore drill, and deployment-specific threat assessment before production use.
 
 ## PostgreSQL acceptance check
 After applying migrations to an isolated PostgreSQL test database and configuring `DATABASE_URL`, `LEDGER_SIGNER_KEY`, and `LEDGER_SIGNER_ID`, run:

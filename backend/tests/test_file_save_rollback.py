@@ -57,3 +57,25 @@ def test_file_save_rejects_symlinked_parent_directory(client, tmp_path):
     response = client.post("/file/save", json={"path": "linked-dir/protected.txt", "content": "overwrite"})
     assert response.status_code == 400
     assert protected.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_file_save_reports_manual_reconciliation_when_compensation_fails(client, db_session, monkeypatch):
+    target = Path(main.BASE_WORKSPACE) / "compensation-failed.txt"
+    assert not target.exists()
+
+    def fail_commit():
+        raise RuntimeError("injected database commit failure")
+
+    def fail_remove(_parent_fd, _name):
+        raise OSError("injected filesystem compensation failure")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+    monkeypatch.setattr(main, "remove_file", fail_remove)
+    response = client.post("/file/save", json={"path": "compensation-failed.txt", "content": "remains-on-disk"})
+
+    assert response.status_code == 503
+    assert "manual reconciliation required" in response.json()["detail"]
+    assert "compensation-failed.txt" in response.json()["detail"]
+    # This is an intentionally injected irrecoverable boundary: the response
+    # must not claim the file was rolled back when the compensation failed.
+    assert target.read_text(encoding="utf-8") == "remains-on-disk"

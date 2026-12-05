@@ -345,10 +345,22 @@ def save_file(body: FileSaveRequest, db: Session = Depends(get_db), _auth: None 
             db.commit()
         except Exception as exc:
             db.rollback()
-            if previous_bytes is None:
-                remove_file(parent_fd, name)
-            else:
-                atomic_replace(parent_fd, name, previous_bytes)
+            try:
+                if previous_bytes is None:
+                    remove_file(parent_fd, name)
+                else:
+                    atomic_replace(parent_fd, name, previous_bytes)
+            except Exception as compensation_exc:
+                # The database transaction did not commit and the prior
+                # filesystem state could not be restored. Do not imply that
+                # rollback succeeded; surface an explicit reconciliation state.
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "database commit failed and filesystem compensation failed; "
+                        f"manual reconciliation required for workspace path '{rel_path}'"
+                    ),
+                ) from compensation_exc
             if isinstance(exc, RuntimeError):
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             raise
