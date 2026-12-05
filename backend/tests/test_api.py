@@ -102,7 +102,7 @@ def test_receipt_validation(client):
     assert receipt["eventId"] == evt_id
 
 
-def test_file_save_and_open_creates_events(client):
+def test_file_save_and_open_creates_events(client, db_session):
     path = "notes/t1.txt"
     save_resp = client.post("/file/save", json={"path": path, "content": "hello world"})
     assert save_resp.status_code == 200
@@ -127,3 +127,12 @@ def test_file_save_and_open_creates_events(client):
     events = events_resp.json()
     ids = {e["id"] for e in events}
     assert saved_event_id in ids
+
+    # Every API-created event, including file operations, must have a signed
+    # ledger record and pass exhaustive event-binding verification.
+    from sqlalchemy import select, func
+    from backend.models import Event, LedgerRecord
+    from backend.ledger.verify import verify_ledger
+    from backend.config import settings
+    assert db_session.scalar(select(func.count()).select_from(Event)) == db_session.scalar(select(func.count()).select_from(LedgerRecord))
+    assert verify_ledger(db_session, settings.trusted_signer_public_keys)["valid"] is True

@@ -22,9 +22,9 @@ def test_append_event_with_ledger_creates_rows(db_session, test_signing_key_hex)
     ledger = db_session.query(LedgerRecord).filter_by(seq=ledger_seq).one_or_none()
     assert ledger is not None
 
-    from backend.ledger.crypto import canonical_json_bytes, sha256_hex, chain_hash
-    payload_hash = sha256_hex(canonical_json_bytes(ev.payload))
-    assert payload_hash == ledger.payload_hash
+    from backend.ledger.crypto import event_binding_hash
+    assert ledger.binding_version == 2
+    assert event_binding_hash(ev) == ledger.payload_hash
 
     from nacl.signing import VerifyKey
     vk = VerifyKey(bytes.fromhex(signer.public_key_hex()))

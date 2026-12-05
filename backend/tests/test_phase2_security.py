@@ -35,7 +35,7 @@ def test_verifier_accepts_valid_chain_and_detects_payload_tampering(db_session, 
     db_session.commit()
     invalid = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
     assert invalid["valid"] is False
-    assert invalid["reason"] == "payload hash mismatch"
+    assert invalid["reason"] == "event binding hash mismatch"
 
 def test_verifier_rejects_invalid_signature(db_session, test_signing_key_hex):
     from backend.ledger.crypto import LocalSigner

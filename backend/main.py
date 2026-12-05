@@ -17,6 +17,8 @@ from backend.cse.schemas import TransitionRequest
 from backend.cse.service import process_transition
 from backend.config import settings
 from backend.ledger.verify import verify_ledger
+from backend.ledger.append import append_event_with_ledger
+from backend.ledger.crypto import LocalSigner
 from backend.workspace_fs import open_parent, read_regular, atomic_replace, remove_file
 
 app = FastAPI()
@@ -148,6 +150,21 @@ class FileSaveResponse(BaseModel):
     parentId: Optional[str] = None
 
 
+def append_api_event(db: Session, event_id: str, name: str, timestamp: int, payload: dict, parent_id: str | None = None, metadata: dict | None = None, commit: bool = True):
+    """Append API-originated events through the same trusted signed ledger path."""
+    if not settings.ledger_signer_key:
+        raise RuntimeError("LEDGER_SIGNER_KEY must be configured to authorize events")
+    signer = LocalSigner(settings.ledger_signer_key)
+    signer_id = settings.ledger_signer_id or "local-dev"
+    trusted_key = settings.trusted_signer_public_keys.get(signer_id)
+    if not trusted_key or trusted_key.lower() != signer.public_key_hex().lower():
+        raise RuntimeError("active signing key is not present in the trusted signer registry")
+    return append_event_with_ledger(db, {
+        "id": event_id, "name": name, "timestamp": timestamp,
+        "parentId": parent_id, "payload": payload, "metadata": metadata or {},
+    }, signer, signer_id=signer_id, commit=commit)
+
+
 # --- Helpers ---
 
 def event_exists_db(db: Session, event_id: str) -> bool:
@@ -183,11 +200,13 @@ def create_event(body: EventCreate, db: Session = Depends(get_db), _auth: None =
     event_id = str(uuid.uuid4())
     timestamp = int(time.time())
 
-    ev = Event(id=event_id, timestamp=timestamp, name=name, parentId=parentId)
-    db.add(ev)
-    db.commit()
-    # refresh to ensure we have any defaults
-    db.refresh(ev)
+    try:
+        append_api_event(db, event_id, name, timestamp,
+                         {"name": name, "parentId": parentId}, parent_id=parentId,
+                         metadata={"source": "api.events.create"})
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return EventResponse(id=event_id, timestamp=timestamp, name=name, parentId=parentId)
 
@@ -275,11 +294,16 @@ def open_file(body: FileOpenRequest, db: Session = Depends(get_db), _auth: None 
         os.close(parent_fd)
     timestamp = int(time.time())
     event_id = str(uuid.uuid4())
-    ev = Event(id=event_id, timestamp=timestamp, name="File.Opened", parentId=None)
-    fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=rel_path, timestamp=timestamp)
+    file_event_id = str(uuid.uuid4())
+    fe = FileEvent(id=file_event_id, eventId=event_id, path=rel_path, timestamp=timestamp)
     try:
-        db.add_all([ev, fe])
+        append_api_event(db, event_id, "File.Opened", timestamp, {"path": rel_path, "file_event_id": file_event_id},
+                         metadata={"source": "api.file.open"}, commit=False)
+        db.add(fe)
         db.commit()
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception:
         db.rollback()
         raise
@@ -313,16 +337,20 @@ def save_file(body: FileSaveRequest, db: Session = Depends(get_db), _auth: None 
             last = db.execute(select(FileEvent).where(FileEvent.path == rel_path).order_by(FileEvent.timestamp.desc()).limit(1)).scalars().first()
             parent_id = last.eventId if last else None
             event_id = str(uuid.uuid4())
-            ev = Event(id=event_id, timestamp=timestamp, name="File.Saved", parentId=parent_id)
-            fe = FileEvent(id=str(uuid.uuid4()), eventId=event_id, path=rel_path, timestamp=timestamp)
-            db.add_all([ev, fe])
+            file_event_id = str(uuid.uuid4())
+            fe = FileEvent(id=file_event_id, eventId=event_id, path=rel_path, timestamp=timestamp)
+            append_api_event(db, event_id, "File.Saved", timestamp, {"path": rel_path, "file_event_id": file_event_id},
+                             parent_id=parent_id, metadata={"source": "api.file.save"}, commit=False)
+            db.add(fe)
             db.commit()
-        except Exception:
+        except Exception as exc:
             db.rollback()
             if previous_bytes is None:
                 remove_file(parent_fd, name)
             else:
                 atomic_replace(parent_fd, name, previous_bytes)
+            if isinstance(exc, RuntimeError):
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             raise
     finally:
         os.close(parent_fd)

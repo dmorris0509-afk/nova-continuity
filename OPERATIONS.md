@@ -35,3 +35,12 @@ After applying migrations to an isolated PostgreSQL test database and configurin
 `PYTHONPATH=. python scripts/phase5_postgres_acceptance.py`
 
 The script creates a uniquely named acceptance contract and event, verifies idempotent replay and the trusted-key ledger chain, and leaves the test records in place for inspection. Run it only against a dedicated test database; it does not delete existing contracts or data.
+
+## Event integrity and legacy coverage
+
+- All API-created events must be appended through the signed ledger writer. Direct ORM inserts into `events` are not an authorized event-ingestion path.
+- Ledger binding version 1 verifies the historical payload-only digest. Binding version 2 hashes the complete event identity and content (`id`, `timestamp`, `name`, `parentId`, `payload`, and `metadata`) before it is chained and signed.
+- Migration `20261205_02` classifies pre-existing events without ledger records in `legacy_event_baselines` as `pre-ledger-unsigned`. This is an explicit historical classification, not a signature or proof of authenticity. `/ledger/verify` reports incomplete coverage (`valid: false`) while any such baseline events remain.
+- A successful verification requires every event to have a ledger record and every ledger record to pass sequence, chain, event-binding, and trusted-signature checks.
+- PostgreSQL ledger writes use a transaction-scoped advisory lock. This is a single-database serialization mechanism and a throughput tradeoff; it does not coordinate independent databases or regions.
+- Migration `20261205_02` is intentionally non-reversible because dropping its legacy classifications would erase provenance. Restore a tested backup and use a reviewed forward migration for rollback/recovery; do not run an automatic downgrade as a recovery plan.

@@ -37,7 +37,15 @@ class LedgerRecord(Base):
     chain_hash = Column(String, nullable=False, unique=True)
     signature = Column(LargeBinary, nullable=False)
     signer_id = Column(String, nullable=False)
+    binding_version = Column(Integer, nullable=False, default=1, server_default="1")
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+
+class LegacyEventBaseline(Base):
+    __tablename__ = "legacy_event_baselines"
+    event_seq = Column(Integer, ForeignKey("events.seq"), primary_key=True)
+    event_id = Column(String, nullable=False, unique=True)
+    classification = Column(String, nullable=False)
+    classified_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
 
 class IdempotencyRecord(Base):
     __tablename__ = "idempotency_records"

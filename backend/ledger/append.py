@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from sqlalchemy import select, text
 from backend.models import Event, LedgerRecord
-from backend.ledger.crypto import canonical_json_bytes, sha256_hex, chain_hash
+from backend.ledger.crypto import canonical_json_bytes, sha256_hex, chain_hash, event_binding_hash
 
 def lock_ledger_append(db):
     """Serialize PostgreSQL ledger writers for the duration of the transaction."""
@@ -19,14 +19,14 @@ def append_event_with_ledger(db, envelope, signer, signer_id="local-dev", commit
     try:
         # Also protect direct ledger appends that do not pass through CSE.
         lock_ledger_append(db)
-        payload_hash = sha256_hex(canonical_json_bytes(envelope.get("payload")))
         previous = db.execute(select(LedgerRecord).order_by(LedgerRecord.seq.desc()).limit(1)).scalar_one_or_none()
         prev_hash = previous.chain_hash if previous else None
         event = Event(id=str(envelope["id"]), timestamp=int(envelope["timestamp"]), name=str(envelope["name"]), parentId=envelope.get("parentId"), payload=envelope.get("payload"), event_metadata=envelope.get("metadata") or {})
+        payload_hash = event_binding_hash(event)
         db.add(event)
         db.flush()
         created_at = datetime.now(timezone.utc)
-        record = LedgerRecord(event_seq=event.seq, prev_hash=prev_hash, payload_hash=payload_hash, chain_hash="0" * 64, signature=b"pending", signer_id=signer_id, created_at=created_at)
+        record = LedgerRecord(event_seq=event.seq, prev_hash=prev_hash, payload_hash=payload_hash, binding_version=2, chain_hash="0" * 64, signature=b"pending", signer_id=signer_id, created_at=created_at)
         db.add(record)
         db.flush()
         db.refresh(record)

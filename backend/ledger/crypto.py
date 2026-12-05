@@ -26,6 +26,18 @@ def _timestamp_text(value):
             return value
     return str(value)
 
+def event_binding_hash(event):
+    """Hash every security-relevant event field using canonical JSON."""
+    bound = {
+        "id": str(event.id),
+        "timestamp": int(event.timestamp),
+        "name": str(event.name),
+        "parentId": event.parentId,
+        "payload": event.payload,
+        "metadata": event.event_metadata or {},
+    }
+    return sha256_hex(canonical_json_bytes(bound))
+
 def chain_hash(prev_hash, payload_hash, event_seq, created_at):
     body = {"prev_hash": prev_hash, "payload_hash": payload_hash, "event_seq": int(event_seq), "created_at": _timestamp_text(created_at)}
     return sha256_hex(canonical_json_bytes(body))

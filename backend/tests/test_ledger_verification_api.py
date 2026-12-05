@@ -1,41 +1,58 @@
-# backend/tests/test_ledger_verification_api.py
-import json
 from backend.tests.helpers import create_event_via_append
-from backend.ledger.crypto import canonical_json_bytes, sha256_hex, chain_hash
+from backend.ledger.crypto import event_binding_hash, chain_hash
+from backend.ledger.verify import verify_ledger
+from backend.models import Event, LedgerRecord
 
-def test_ledger_verify_range_and_tamper_detection(db_session, test_signing_key_hex):
-    s1, _ = create_event_via_append(db_session, test_signing_key_hex, "obj", "create", {"id":"o1"})
-    s2, _ = create_event_via_append(db_session, test_signing_key_hex, "obj", "update", {"id":"o1","v":2})
 
-    rows = db_session.execute("SELECT l.seq, l.event_seq, l.prev_hash, l.payload_hash, l.chain_hash, l.signature, l.signer_id, e.payload, l.created_at FROM ledger l JOIN events e ON e.seq = l.event_seq ORDER BY l.seq").fetchall()
+@__import__("pytest").mark.parametrize("field,value", [
+    ("id", "tampered-id"),
+    ("timestamp", 999999),
+    ("name", "Tampered.Event"),
+    ("parentId", "tampered-parent"),
+    ("payload", {"id": "o1", "v": 999}),
+    ("event_metadata", {"origin": "tampered"}),
+])
+def test_ledger_verify_range_and_tamper_detection(db_session, test_signing_key_hex, field, value):
+    from backend.ledger.crypto import LocalSigner
+    s1, _ = create_event_via_append(db_session, test_signing_key_hex, "obj", "create", {"id": "o1"}, metadata={"origin": "test"})
+    s2, _ = create_event_via_append(db_session, test_signing_key_hex, "obj", "update", {"id": "o1", "v": 2})
+    signer = LocalSigner(test_signing_key_hex)
+    assert verify_ledger(db_session, {"test-signer": signer.public_key_hex()})["valid"] is True
+    rows = db_session.execute(__import__("sqlalchemy").select(LedgerRecord, Event).join(Event, Event.seq == LedgerRecord.event_seq).order_by(LedgerRecord.seq)).all()
     prev_hash = None
-    for row in rows:
-        seq, event_seq, prev_h, payload_hash, chain_h, signature, signer_id, payload, created_at = row
-        if isinstance(payload, str):
-            payload_obj = json.loads(payload)
-        else:
-            payload_obj = payload
-        recomputed_payload_hash = sha256_hex(canonical_json_bytes(payload_obj))
-        assert recomputed_payload_hash == payload_hash
-        recomputed_chain = chain_hash(prev_hash, payload_hash, event_seq, created_at)
-        assert recomputed_chain == chain_h
-        prev_hash = chain_h
+    for record, event in rows:
+        assert event_binding_hash(event) == record.payload_hash
+        assert chain_hash(prev_hash, record.payload_hash, event.seq, record.created_at) == record.chain_hash
+        prev_hash = record.chain_hash
 
-    ev = db_session.execute("SELECT seq, payload FROM events ORDER BY seq LIMIT 1").fetchone()
-    ev_seq = ev[0]
-    db_session.execute("UPDATE events SET payload = :p WHERE seq = :s", {"p": json.dumps({"id":"o1","v":999}), "s": ev_seq})
+    first_event = db_session.get(Event, s1)
+    setattr(first_event, field, value)
     db_session.commit()
+    invalid = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
+    assert invalid["valid"] is False
+    assert invalid["reason"] == "event binding hash mismatch"
 
-    row = db_session.execute("SELECT l.chain_hash, e.payload, l.prev_hash, l.event_seq, l.created_at FROM ledger l JOIN events e ON e.seq = l.event_seq WHERE l.event_seq = :s", {"s": ev_seq}).fetchone()
-    stored_chain = row[0]
-    payload = row[1]
-    prev_hash = row[2]
-    event_seq = row[3]
-    created_at = row[4]
-    if isinstance(payload, str):
-        payload_obj = json.loads(payload)
-    else:
-        payload_obj = payload
-    recomputed_payload_hash = sha256_hex(canonical_json_bytes(payload_obj))
-    recomputed_chain = chain_hash(prev_hash, recomputed_payload_hash, event_seq, created_at)
-    assert recomputed_chain != stored_chain
+
+def test_verifier_rejects_event_without_ledger_record(db_session, test_signing_key_hex):
+    event = Event(id="unledgered", timestamp=1, name="Unledgered", payload={"x": 1}, event_metadata={})
+    db_session.add(event)
+    db_session.commit()
+    from backend.ledger.crypto import LocalSigner
+    signer = LocalSigner(test_signing_key_hex)
+    result = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
+    assert result["valid"] is False
+    assert result["reason"] == "event missing ledger entry"
+
+
+def test_verifier_reports_classified_legacy_events_as_incomplete(db_session, test_signing_key_hex):
+    from backend.models import LegacyEventBaseline
+    event = Event(id="legacy-unledgered", timestamp=1, name="Legacy", payload=None, event_metadata={})
+    db_session.add(event)
+    db_session.flush()
+    db_session.add(LegacyEventBaseline(event_seq=event.seq, event_id=event.id, classification="pre-ledger-unsigned"))
+    db_session.commit()
+    from backend.ledger.crypto import LocalSigner
+    signer = LocalSigner(test_signing_key_hex)
+    result = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
+    assert result["valid"] is False
+    assert result["reason"] == "legacy unsigned events classified outside signed ledger"

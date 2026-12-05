@@ -18,8 +18,8 @@ def test_file_save_restores_previous_bytes_when_database_commit_fails(client, db
         raise RuntimeError("injected database commit failure")
 
     monkeypatch.setattr(db_session, "commit", fail_commit)
-    with pytest.raises(RuntimeError, match="injected database commit failure"):
-        client.post("/file/save", json={"path": "rollback.txt", "content": "replacement"})
+    response = client.post("/file/save", json={"path": "rollback.txt", "content": "replacement"})
+    assert response.status_code == 503
 
     assert target.read_bytes() == b"original-content"
     assert not list(target.parent.glob(".nova-*"))
@@ -35,8 +35,8 @@ def test_file_save_removes_new_file_when_database_commit_fails(client, db_sessio
         raise RuntimeError("injected database commit failure")
 
     monkeypatch.setattr(db_session, "commit", fail_commit)
-    with pytest.raises(RuntimeError, match="injected database commit failure"):
-        client.post("/file/save", json={"path": "new-on-failure.txt", "content": "must-not-remain"})
+    response = client.post("/file/save", json={"path": "new-on-failure.txt", "content": "must-not-remain"})
+    assert response.status_code == 503
 
     assert not target.exists()
     assert not list(target.parent.glob(".nova-*"))
