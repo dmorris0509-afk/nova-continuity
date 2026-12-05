@@ -40,7 +40,32 @@ def verify_governance_authorization(public_key_hex, authorization):
         return False
 
 
-def verify_governance_root_rotation_chain(events, bootstrap_public_key_hex, configured_current_public_key_hex):
+def verify_governance_recovery_quorum(public_keys, threshold, signed_fields, signatures):
+    """Verify distinct configured recovery custodians over one canonical authorization."""
+    if not isinstance(public_keys, dict) or not isinstance(threshold, int) or threshold < 2 or threshold > len(public_keys):
+        return False, "governance recovery quorum is not safely configured"
+    configured_values = [value.lower() for value in public_keys.values() if isinstance(value, str)]
+    if len(configured_values) != len(public_keys) or len(set(configured_values)) != len(public_keys):
+        return False, "governance recovery custodians must have distinct public keys"
+    if not isinstance(signatures, dict):
+        return False, "governance recovery signatures are missing"
+    valid = set()
+    for custodian_id, signature_hex in signatures.items():
+        public_hex = public_keys.get(custodian_id)
+        if not isinstance(public_hex, str) or len(public_hex) != 64 or not isinstance(signature_hex, str):
+            continue
+        try:
+            VerifyKey(bytes.fromhex(public_hex)).verify(canonical_json_bytes(signed_fields), bytes.fromhex(signature_hex))
+            valid.add(custodian_id)
+        except (BadSignatureError, ValueError, TypeError):
+            continue
+    if len(valid) < threshold:
+        return False, f"governance recovery quorum not met ({len(valid)}/{threshold})"
+    return True, None
+
+
+def verify_governance_root_rotation_chain(events, bootstrap_public_key_hex, configured_current_public_key_hex,
+                                          recovery_public_keys=None, recovery_threshold=0):
     """Replay sequential root rotations from an out-of-band bootstrap anchor."""
     current = bootstrap_public_key_hex
     configured_predecessor = bootstrap_public_key_hex
@@ -48,9 +73,9 @@ def verify_governance_root_rotation_chain(events, bootstrap_public_key_hex, conf
     seen_ids = set()
     for event in events:
         payload = event.payload or {}
-        if event.name != "Governance.RootRotated":
+        if event.name not in {"Governance.RootRotated", "Governance.RootRecovered"}:
             continue
-        rotation_id = payload.get("rotation_id")
+        rotation_id = payload.get("rotation_id") or payload.get("recovery_id")
         if not rotation_id or rotation_id in seen_ids:
             return False, "duplicate or missing governance rotation ID"
         if payload.get("prior_public_key") != current:
@@ -64,8 +89,24 @@ def verify_governance_root_rotation_chain(events, bootstrap_public_key_hex, conf
             "issued_at": payload.get("issued_at"),
             "expires_at": payload.get("expires_at"),
         }
-        if not verify_governance_authorization(current, {**authorization, "signature": payload.get("governance_signature")}):
-            return False, "governance root rotation signature invalid"
+        if event.name == "Governance.RootRotated":
+            if not verify_governance_authorization(current, {**authorization, "signature": payload.get("governance_signature")}):
+                return False, "governance root rotation signature invalid"
+            # Historical Closure 008 rotations predate quorum policy. Their signed ledger
+            # payload remains verifiable; all new endpoint-created rotations carry quorum signatures.
+            if "recovery_signatures" in payload:
+                quorum_ok, quorum_error = verify_governance_recovery_quorum(
+                    recovery_public_keys or {}, recovery_threshold, authorization, payload.get("recovery_signatures"))
+                if not quorum_ok:
+                    return False, quorum_error
+        else:
+            recovery_fields = {key: payload.get(key) for key in (
+                "recovery_id", "prior_public_key", "new_public_key", "reason", "change_reference",
+                "issued_at", "expires_at", "compromise_statement")}
+            quorum_ok, quorum_error = verify_governance_recovery_quorum(
+                recovery_public_keys or {}, recovery_threshold, recovery_fields, payload.get("recovery_signatures"))
+            if not quorum_ok:
+                return False, quorum_error
         if not isinstance(authorization["new_public_key"], str) or len(authorization["new_public_key"]) != 64:
             return False, "governance root rotation contains invalid next key"
         try:

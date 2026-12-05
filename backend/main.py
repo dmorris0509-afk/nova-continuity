@@ -160,6 +160,19 @@ class GovernanceRootRotationRequest(BaseModel):
     issued_at: int
     expires_at: int
     signature: str = Field(..., min_length=128, max_length=128)
+    recovery_signatures: dict[str, str] = Field(...)
+
+
+class GovernanceRootRecoveryRequest(BaseModel):
+    recovery_id: str = Field(..., min_length=8, max_length=200)
+    prior_public_key: str = Field(..., min_length=64, max_length=64)
+    new_public_key: str = Field(..., min_length=64, max_length=64)
+    reason: str = Field(..., min_length=8, max_length=2000)
+    change_reference: str = Field(..., min_length=1, max_length=200)
+    compromise_statement: str = Field(..., min_length=20, max_length=4000)
+    issued_at: int
+    expires_at: int
+    recovery_signatures: dict[str, str] = Field(...)
 
 
 class SignerTrustChangeRequest(BaseModel):
@@ -506,14 +519,15 @@ def record_governance_root_rotation(
 ):
     """Record a current-root-authorized successor; deploy the successor separately."""
     from backend.ledger.crypto import sha256_hex
-    from backend.ledger.trust import verify_governance_authorization, verify_governance_root_rotation_chain
+    from backend.ledger.trust import verify_governance_authorization, verify_governance_root_rotation_chain, verify_governance_recovery_quorum
     now = int(time.time())
     bootstrap = settings.governance_bootstrap_public_key
     current = settings.governance_authority_public_key
     if not bootstrap or not current:
         raise HTTPException(status_code=503, detail="governance bootstrap/current root is not configured")
-    rotations = db.execute(select(Event).where(Event.name == "Governance.RootRotated").order_by(Event.seq.asc())).scalars().all()
-    valid_chain, chain_error = verify_governance_root_rotation_chain(rotations, bootstrap, current)
+    rotations = db.execute(select(Event).where(Event.name.in_(["Governance.RootRotated", "Governance.RootRecovered"])).order_by(Event.seq.asc())).scalars().all()
+    valid_chain, chain_error = verify_governance_root_rotation_chain(rotations, bootstrap, current,
+        settings.governance_recovery_public_keys, settings.governance_recovery_threshold)
     if not valid_chain:
         raise HTTPException(status_code=503, detail=chain_error)
     if rotations and (rotations[-1].payload or {}).get("activation_stage") == "authorized-not-deployed" and (rotations[-1].payload or {}).get("new_public_key") != current:
@@ -528,8 +542,14 @@ def record_governance_root_rotation(
         raise HTTPException(status_code=422, detail="successor governance key must be hexadecimal")
     if body.expires_at <= body.issued_at or body.expires_at - body.issued_at > 86400 or body.issued_at > now + 300 or body.expires_at < now:
         raise HTTPException(status_code=422, detail="root rotation authorization is expired or outside the permitted 24-hour validity window")
-    if not verify_governance_authorization(current, body.dict()):
+    if not verify_governance_authorization(current, {key: value for key, value in body.dict().items() if key != "recovery_signatures"}):
         raise HTTPException(status_code=403, detail="current governance root signature is invalid")
+    quorum_ok, quorum_error = verify_governance_recovery_quorum(settings.governance_recovery_public_keys,
+        settings.governance_recovery_threshold,
+        {key: value for key, value in body.dict().items() if key not in {"signature", "recovery_signatures"}},
+        body.recovery_signatures)
+    if not quorum_ok:
+        raise HTTPException(status_code=403, detail=quorum_error)
     from backend.ledger.append import lock_ledger_append
     lock_ledger_append(db)
     if any((event.payload or {}).get("rotation_id") == body.rotation_id for event in rotations):
@@ -543,6 +563,7 @@ def record_governance_root_rotation(
         "new_public_key": body.new_public_key, "reason": body.reason,
         "change_reference": body.change_reference, "issued_at": body.issued_at,
         "expires_at": body.expires_at, "governance_signature": body.signature,
+        "recovery_signatures": body.recovery_signatures,
         "prior_key_fingerprint_sha256": sha256_hex(bytes.fromhex(body.prior_public_key)),
         "new_key_fingerprint_sha256": sha256_hex(bytes.fromhex(body.new_public_key)),
         "actor_id": actor_id, "activation_stage": "authorized-not-deployed",
@@ -557,10 +578,69 @@ def record_governance_root_rotation(
             "new_key_fingerprint_sha256": payload["new_key_fingerprint_sha256"], "actor_id": actor_id}
 
 
+@app.post("/governance/root-recoveries")
+def record_governance_root_recovery(
+    body: GovernanceRootRecoveryRequest,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+    _auth: None = Depends(require_scope("signers:admin")),
+):
+    """Authorize emergency root replacement using the separately configured recovery quorum."""
+    from backend.ledger.crypto import sha256_hex
+    from backend.ledger.trust import verify_governance_recovery_quorum, verify_governance_root_rotation_chain
+    now = int(time.time())
+    bootstrap, current = settings.governance_bootstrap_public_key, settings.governance_authority_public_key
+    if not bootstrap or not current:
+        raise HTTPException(status_code=503, detail="governance bootstrap/current root is not configured")
+    rows = db.execute(select(Event).where(Event.name.in_(["Governance.RootRotated", "Governance.RootRecovered"])).order_by(Event.seq.asc())).scalars().all()
+    valid, error = verify_governance_root_rotation_chain(rows, bootstrap, current,
+        settings.governance_recovery_public_keys, settings.governance_recovery_threshold)
+    if not valid:
+        raise HTTPException(status_code=503, detail=error)
+    if rows and (rows[-1].payload or {}).get("activation_stage") == "authorized-not-deployed" and (rows[-1].payload or {}).get("new_public_key") != current:
+        raise HTTPException(status_code=409, detail="previous governance successor is authorized but not deployed")
+    if body.prior_public_key != current:
+        raise HTTPException(status_code=409, detail="recovery prior key does not match reconstructed current governance root")
+    if body.new_public_key in {current, bootstrap}:
+        raise HTTPException(status_code=422, detail="recovery successor must be a distinct governance key")
+    try:
+        bytes.fromhex(body.new_public_key)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="recovery successor key must be hexadecimal")
+    if body.expires_at <= body.issued_at or body.expires_at - body.issued_at > 86400 or body.issued_at > now + 300 or body.expires_at < now:
+        raise HTTPException(status_code=422, detail="recovery authorization is expired or outside the permitted 24-hour validity window")
+    fields = {key: value for key, value in body.dict().items() if key != "recovery_signatures"}
+    quorum_ok, quorum_error = verify_governance_recovery_quorum(settings.governance_recovery_public_keys,
+        settings.governance_recovery_threshold, fields, body.recovery_signatures)
+    if not quorum_ok:
+        raise HTTPException(status_code=403, detail=quorum_error)
+    from backend.ledger.append import lock_ledger_append
+    lock_ledger_append(db)
+    if any((event.payload or {}).get("recovery_id") == body.recovery_id or (event.payload or {}).get("rotation_id") == body.recovery_id for event in rows):
+        raise HTTPException(status_code=409, detail="governance recovery ID has already been consumed")
+    token = (authorization or "")[7:] if (authorization or "").startswith("Bearer ") else ""
+    actor_id = settings.api_token_principals.get(token)
+    if not actor_id:
+        raise HTTPException(status_code=403, detail="administrative token has no attributable principal identity")
+    payload = {**fields, "recovery_signatures": body.recovery_signatures,
+        "prior_key_fingerprint_sha256": sha256_hex(bytes.fromhex(body.prior_public_key)),
+        "new_key_fingerprint_sha256": sha256_hex(bytes.fromhex(body.new_public_key)),
+        "actor_id": actor_id, "activation_stage": "authorized-not-deployed"}
+    try:
+        append_api_event(db, str(uuid.uuid4()), "Governance.RootRecovered", now, payload,
+            metadata={"source": "api.governance-root-recovery", "evidence_type": "recovery-quorum-authorization"})
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"status": "successor-authorized-not-deployed", "recovery_id": body.recovery_id,
+        "new_key_fingerprint_sha256": payload["new_key_fingerprint_sha256"], "actor_id": actor_id}
+
+
 @app.get("/governance/root-rotations")
 def list_governance_root_rotations(db: Session = Depends(get_db), _auth: None = Depends(require_scope("ledger:verify"))):
-    rows = db.execute(select(Event).where(Event.name == "Governance.RootRotated").order_by(Event.seq.asc())).scalars().all()
+    rows = db.execute(select(Event).where(Event.name.in_(["Governance.RootRotated", "Governance.RootRecovered"])).order_by(Event.seq.asc())).scalars().all()
     valid, error = __import__("backend.ledger.trust", fromlist=["verify_governance_root_rotation_chain"]).verify_governance_root_rotation_chain(
-        rows, settings.governance_bootstrap_public_key, settings.governance_authority_public_key
+        rows, settings.governance_bootstrap_public_key, settings.governance_authority_public_key,
+        settings.governance_recovery_public_keys, settings.governance_recovery_threshold
     ) if settings.governance_bootstrap_public_key and settings.governance_authority_public_key else (False, "governance root is not configured")
     return {"valid": valid, "reason": error, "current_deployment_key_fingerprint_sha256": __import__("backend.ledger.crypto", fromlist=["sha256_hex"]).sha256_hex(bytes.fromhex(settings.governance_authority_public_key)) if settings.governance_authority_public_key else None, "rotations": [{"event_id": row.id, "event_seq": row.seq, "payload": row.payload} for row in rows]}

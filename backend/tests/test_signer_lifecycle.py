@@ -172,21 +172,24 @@ def test_governance_root_rotation_chain_reconstructs_from_bootstrap_anchor(db_se
     from types import SimpleNamespace
     from backend.ledger.trust import verify_governance_root_rotation_chain
     root0, root1, root2 = SigningKey.generate(), SigningKey.generate(), SigningKey.generate()
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    recovery_public = {name: key.verify_key.encode().hex() for name, key in custodians.items()}
     def event(rotation_id, prior, successor, signer):
         now = int(time.time())
         body = {"rotation_id": rotation_id, "prior_public_key": prior, "new_public_key": successor,
                 "reason": "Scheduled root key replacement", "change_reference": rotation_id,
                 "issued_at": now - 1, "expires_at": now + 600}
         signature = signer.sign(canonical_json_bytes(body)).signature.hex()
-        return SimpleNamespace(name="Governance.RootRotated", payload={**body, "governance_signature": signature})
+        recovery = {name: key.sign(canonical_json_bytes(body)).signature.hex() for name, key in list(custodians.items())[:2]}
+        return SimpleNamespace(name="Governance.RootRotated", payload={**body, "governance_signature": signature, "recovery_signatures": recovery})
     events = [
         event("root-rotation-0001", root0.verify_key.encode().hex(), root1.verify_key.encode().hex(), root0),
         event("root-rotation-0002", root1.verify_key.encode().hex(), root2.verify_key.encode().hex(), root1),
     ]
-    assert verify_governance_root_rotation_chain(events, root0.verify_key.encode().hex(), root2.verify_key.encode().hex()) == (True, None)
-    assert verify_governance_root_rotation_chain(events, root0.verify_key.encode().hex(), root1.verify_key.encode().hex())[0] is False
+    assert verify_governance_root_rotation_chain(events, root0.verify_key.encode().hex(), root2.verify_key.encode().hex(), recovery_public, 2) == (True, None)
+    assert verify_governance_root_rotation_chain(events, root0.verify_key.encode().hex(), root1.verify_key.encode().hex(), recovery_public, 2)[0] is False
     tampered = SimpleNamespace(name="Governance.RootRotated", payload={**events[0].payload, "new_public_key": root2.verify_key.encode().hex()})
-    assert verify_governance_root_rotation_chain([tampered], root0.verify_key.encode().hex(), root2.verify_key.encode().hex())[0] is False
+    assert verify_governance_root_rotation_chain([tampered], root0.verify_key.encode().hex(), root2.verify_key.encode().hex(), recovery_public, 2)[0] is False
 
 
 def test_governance_root_rotation_endpoint_records_only_current_root_signed_successor(client, db_session, monkeypatch):
@@ -198,11 +201,15 @@ def test_governance_root_rotation_endpoint_records_only_current_root_signed_succ
     monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:root-custodian"})
     monkeypatch.setattr(settings, "governance_bootstrap_public_key", root.verify_key.encode().hex())
     monkeypatch.setattr(settings, "governance_authority_public_key", root.verify_key.encode().hex())
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    monkeypatch.setattr(settings, "governance_recovery_public_keys", {name: key.verify_key.encode().hex() for name, key in custodians.items()})
+    monkeypatch.setattr(settings, "governance_recovery_threshold", 2)
     now = int(time.time())
     body = {"rotation_id": "root-rotation-test-0001", "prior_public_key": root.verify_key.encode().hex(),
             "new_public_key": successor.verify_key.encode().hex(), "reason": "Planned root key lifecycle rotation",
             "change_reference": "GOV-ROT-001", "issued_at": now - 5, "expires_at": now + 600}
     body["signature"] = root.sign(canonical_json_bytes(body)).signature.hex()
+    body["recovery_signatures"] = {name: key.sign(canonical_json_bytes({k: v for k, v in body.items() if k != "signature"})).signature.hex() for name, key in list(custodians.items())[:2]}
     response = client.post("/governance/root-rotations", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "successor-authorized-not-deployed"
@@ -220,6 +227,9 @@ def test_governance_root_rotation_allows_next_rotation_after_successor_deploymen
     monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:root-custodian"})
     monkeypatch.setattr(settings, "governance_bootstrap_public_key", root0.verify_key.encode().hex())
     monkeypatch.setattr(settings, "governance_authority_public_key", root0.verify_key.encode().hex())
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    monkeypatch.setattr(settings, "governance_recovery_public_keys", {name: key.verify_key.encode().hex() for name, key in custodians.items()})
+    monkeypatch.setattr(settings, "governance_recovery_threshold", 2)
     headers = {"Authorization": f"Bearer {admin_token}"}
     def submit(rotation_id, prior, successor, key):
         now = int(time.time())
@@ -227,6 +237,7 @@ def test_governance_root_rotation_allows_next_rotation_after_successor_deploymen
                 "new_public_key": successor.verify_key.encode().hex(), "reason": "Scheduled root replacement ceremony",
                 "change_reference": rotation_id, "issued_at": now - 1, "expires_at": now + 600}
         body["signature"] = key.sign(canonical_json_bytes(body)).signature.hex()
+        body["recovery_signatures"] = {name: custodian.sign(canonical_json_bytes({k: v for k, v in body.items() if k != "signature"})).signature.hex() for name, custodian in list(custodians.items())[:2]}
         return client.post("/governance/root-rotations", headers=headers, json=body)
     first = submit("root-rotation-seq-0001", root0, root1, root0)
     assert first.status_code == 200, first.text
@@ -237,3 +248,81 @@ def test_governance_root_rotation_allows_next_rotation_after_successor_deploymen
     listing = client.get("/governance/root-rotations", headers={"Authorization": "Bearer test-api-token"})
     assert listing.json()["valid"] is True
     assert len(listing.json()["rotations"]) == 2
+
+
+def test_governance_root_recovery_uses_threshold_quorum_without_compromised_root_signature(client, monkeypatch):
+    from backend.config import settings
+    root, successor = SigningKey.generate(), SigningKey.generate()
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    admin_token = "admin-token-emergency-root-recovery"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:recovery-coordinator"})
+    monkeypatch.setattr(settings, "governance_bootstrap_public_key", root.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "governance_authority_public_key", root.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "governance_recovery_public_keys", {name: key.verify_key.encode().hex() for name, key in custodians.items()})
+    monkeypatch.setattr(settings, "governance_recovery_threshold", 2)
+    now = int(time.time())
+    body = {"recovery_id": "emergency-recovery-0001", "prior_public_key": root.verify_key.encode().hex(),
+        "new_public_key": successor.verify_key.encode().hex(), "reason": "Emergency governance root recovery",
+        "change_reference": "INCIDENT-ROOT-001", "compromise_statement": "Current governance root private key is suspected compromised.",
+        "issued_at": now - 1, "expires_at": now + 600}
+    body["recovery_signatures"] = {name: key.sign(canonical_json_bytes(body)).signature.hex() for name, key in list(custodians.items())[:2]}
+    response = client.post("/governance/root-recoveries", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "successor-authorized-not-deployed"
+    listing = client.get("/governance/root-rotations", headers={"Authorization": "Bearer test-api-token"})
+    assert listing.status_code == 200 and listing.json()["valid"] is True
+    assert listing.json()["reason"] == "successor authorized; deployment pending"
+    assert listing.json()["rotations"][0]["payload"]["recovery_id"] == "emergency-recovery-0001"
+    # Deployment is a separate reviewed action; after changing the configured key, replay must close cleanly.
+    monkeypatch.setattr(settings, "governance_authority_public_key", successor.verify_key.encode().hex())
+    deployed_listing = client.get("/governance/root-rotations", headers={"Authorization": "Bearer test-api-token"})
+    assert deployed_listing.status_code == 200 and deployed_listing.json()["valid"] is True
+    assert deployed_listing.json()["reason"] is None
+
+
+def test_governance_root_recovery_rejects_insufficient_quorum(client, monkeypatch):
+    from backend.config import settings
+    root, successor = SigningKey.generate(), SigningKey.generate()
+    custodians = {f"custodian-{i}": SigningKey.generate() for i in range(3)}
+    admin_token = "admin-token-insufficient-root-recovery"
+    monkeypatch.setattr(settings, "api_tokens", {admin_token: ["signers:admin"]})
+    monkeypatch.setattr(settings, "api_token_principals", {admin_token: "operator:recovery-coordinator"})
+    monkeypatch.setattr(settings, "governance_bootstrap_public_key", root.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "governance_authority_public_key", root.verify_key.encode().hex())
+    monkeypatch.setattr(settings, "governance_recovery_public_keys", {name: key.verify_key.encode().hex() for name, key in custodians.items()})
+    monkeypatch.setattr(settings, "governance_recovery_threshold", 2)
+    now = int(time.time())
+    body = {"recovery_id": "emergency-recovery-0002", "prior_public_key": root.verify_key.encode().hex(),
+        "new_public_key": successor.verify_key.encode().hex(), "reason": "Emergency governance root recovery",
+        "change_reference": "INCIDENT-ROOT-002", "compromise_statement": "Current governance root private key is suspected compromised.",
+        "issued_at": now - 1, "expires_at": now + 600}
+    body["recovery_signatures"] = {"custodian-0": custodians["custodian-0"].sign(canonical_json_bytes(body)).signature.hex()}
+    response = client.post("/governance/root-recoveries", headers={"Authorization": f"Bearer {admin_token}"}, json=body)
+    assert response.status_code == 403 and "quorum not met" in response.text
+
+
+def test_recovery_quorum_rejects_duplicate_custodian_public_keys():
+    from backend.ledger.trust import verify_governance_recovery_quorum
+    key = SigningKey.generate()
+    public = key.verify_key.encode().hex()
+    fields = {"recovery_id": "duplicate-custodian-test"}
+    signature = key.sign(canonical_json_bytes(fields)).signature.hex()
+    ok, reason = verify_governance_recovery_quorum({"custodian-a": public, "custodian-b": public}, 2,
+        fields, {"custodian-a": signature, "custodian-b": signature})
+    assert ok is False and "distinct public keys" in reason
+
+
+def test_legacy_root_rotation_without_recovery_signatures_remains_reconstructable():
+    from types import SimpleNamespace
+    from backend.ledger.trust import verify_governance_root_rotation_chain
+    root, successor = SigningKey.generate(), SigningKey.generate()
+    now = int(time.time())
+    fields = {"rotation_id": "legacy-root-rotation-0001", "prior_public_key": root.verify_key.encode().hex(),
+        "new_public_key": successor.verify_key.encode().hex(), "reason": "Legacy authorized root rotation",
+        "change_reference": "LEGACY-ROT-001", "issued_at": now - 1, "expires_at": now + 600}
+    signature = root.sign(canonical_json_bytes(fields)).signature.hex()
+    event = SimpleNamespace(name="Governance.RootRotated", payload={**fields, "governance_signature": signature,
+        "activation_stage": "authorized-not-deployed"})
+    assert verify_governance_root_rotation_chain([event], root.verify_key.encode().hex(),
+        root.verify_key.encode().hex()) == (True, "successor authorized; deployment pending")

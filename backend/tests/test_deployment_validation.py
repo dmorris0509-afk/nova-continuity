@@ -18,6 +18,8 @@ def _valid_config():
         signer_policies={"production-signer-01": "active"},
         governance_authority_public_key=SigningKey.generate().verify_key.encode().hex(),
         governance_bootstrap_public_key=SigningKey.generate().verify_key.encode().hex(),
+        governance_recovery_public_keys={f"custodian-{i}": SigningKey.generate().verify_key.encode().hex() for i in range(3)},
+        governance_recovery_threshold=2,
         database_url="postgresql+psycopg://nova:secret@db:5432/nova",
     )
 
@@ -67,3 +69,27 @@ def test_production_configuration_requires_identity_for_signer_admin_tokens():
         validate_production_configuration(config)
     config.api_token_principals = {token: "operator:darz"}
     assert validate_production_configuration(config) is True
+
+
+def test_production_configuration_rejects_single_custodian_recovery():
+    config = _valid_config()
+    config.governance_recovery_public_keys = {"only": SigningKey.generate().verify_key.encode().hex()}
+    config.governance_recovery_threshold = 1
+    with pytest.raises(ValueError, match="at least two independent custodian"):
+        validate_production_configuration(config)
+
+
+def test_production_configuration_rejects_impossible_recovery_threshold():
+    config = _valid_config()
+    config.governance_recovery_threshold = 4
+    with pytest.raises(ValueError, match="no greater than the configured custodian count"):
+        validate_production_configuration(config)
+
+
+def test_production_configuration_rejects_duplicate_recovery_custodian_keys():
+    config = _valid_config()
+    shared = SigningKey.generate().verify_key.encode().hex()
+    config.governance_recovery_public_keys = {"custodian-a": shared, "custodian-b": shared}
+    config.governance_recovery_threshold = 2
+    with pytest.raises(ValueError, match="distinct public keys"):
+        validate_production_configuration(config)

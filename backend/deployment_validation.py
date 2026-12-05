@@ -98,6 +98,18 @@ def validate_production_configuration(config=settings):
     bootstrap_key = getattr(config, "governance_bootstrap_public_key", None)
     if not isinstance(bootstrap_key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", bootstrap_key):
         problems.append("GOVERNANCE_BOOTSTRAP_PUBLIC_KEY must be a 32-byte Ed25519 public key encoded as 64 hexadecimal characters")
+    recovery_keys = getattr(config, "governance_recovery_public_keys", None) or {}
+    recovery_threshold = getattr(config, "governance_recovery_threshold", 0)
+    if not isinstance(recovery_keys, dict) or len(recovery_keys) < 2:
+        problems.append("GOVERNANCE_RECOVERY_PUBLIC_KEYS must define at least two independent custodian public keys")
+    elif any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", v) for k, v in recovery_keys.items()):
+        problems.append("GOVERNANCE_RECOVERY_PUBLIC_KEYS must map custodian IDs to 32-byte Ed25519 public keys")
+    elif len({value.lower() for value in recovery_keys.values()}) != len(recovery_keys):
+        problems.append("GOVERNANCE_RECOVERY_PUBLIC_KEYS must use distinct public keys for each custodian")
+    elif any(value.lower() in {str(governance_key or "").lower(), str(bootstrap_key or "").lower()} for value in recovery_keys.values()):
+        problems.append("recovery custodian keys must be distinct from governance root and bootstrap keys")
+    if not isinstance(recovery_threshold, int) or isinstance(recovery_threshold, bool) or recovery_threshold < 2 or (isinstance(recovery_keys, dict) and recovery_threshold > len(recovery_keys)):
+        problems.append("GOVERNANCE_RECOVERY_THRESHOLD must be at least 2 and no greater than the configured custodian count")
 
     database_url = getattr(config, "database_url", "")
     if not isinstance(database_url, str) or not database_url.startswith("postgresql+psycopg://"):

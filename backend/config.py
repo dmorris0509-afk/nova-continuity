@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     signer_policies: dict[str, str] = {}
     governance_authority_public_key: str | None = None
     governance_bootstrap_public_key: str | None = None
+    governance_recovery_public_keys: dict[str, str] = {}
+    governance_recovery_threshold: int = 0
     cors_origins: list[str] = []
     api_auth_token: str | None = None
     api_tokens: dict[str, list[str]] = {}
