@@ -26,6 +26,9 @@ def validate_production_configuration(config=settings):
 
     real_secret("POSTGRES_PASSWORD", getattr(config, "postgres_password", None), 24)
 
+    if getattr(config, "api_auth_token", None):
+        problems.append("API_AUTH_TOKEN compatibility fallback is forbidden in production; use scoped API_TOKENS")
+
     tokens = getattr(config, "api_tokens", None) or {}
     if not isinstance(tokens, dict) or not tokens:
         problems.append("API_TOKENS must define at least one scoped bearer token")

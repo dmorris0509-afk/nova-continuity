@@ -42,3 +42,10 @@ def test_production_configuration_rejects_signer_registry_mismatch():
     config.trusted_signer_public_keys[config.ledger_signer_id] = "0" * 64
     with pytest.raises(ValueError, match="does not match"):
         validate_production_configuration(config)
+
+
+def test_production_configuration_rejects_legacy_wildcard_auth_fallback():
+    config = _valid_config()
+    config.api_auth_token = "legacy-token-value"
+    with pytest.raises(ValueError, match="API_AUTH_TOKEN compatibility fallback"):
+        validate_production_configuration(config)
