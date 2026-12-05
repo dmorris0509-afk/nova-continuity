@@ -12,6 +12,7 @@ command -v docker >/dev/null 2>&1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 target_url="postgresql+psycopg://postgres:${PGPASSWORD}@localhost:5432/nova_restore_test"
+target_cli_url="postgresql://postgres:${PGPASSWORD}@localhost:5432/nova_restore_test"
 pg_container=$(docker ps -q --filter ancestor=postgres:16-alpine | head -n 1)
 test -n "$pg_container"
 export PGPASSWORD
@@ -38,7 +39,7 @@ age -d -i "$work/age-key" -o "$work/decrypted.dump" "$work/source.dump.age"
 cmp "$work/source.dump" "$work/decrypted.dump"
 # Create a distinct empty target DB; no DROP/overwrite operation is used.
 docker exec -e PGPASSWORD="$PGPASSWORD" "$pg_container" psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE nova_restore_test'
-docker exec -i -e PGPASSWORD="$PGPASSWORD" "$pg_container" pg_restore --exit-on-error --no-owner --dbname="$target_url" < "$work/decrypted.dump"
+docker exec -i -e PGPASSWORD="$PGPASSWORD" "$pg_container" pg_restore --exit-on-error --no-owner --dbname="$target_cli_url" < "$work/decrypted.dump"
 # Compare relevant source and restored row counts.
 for table in events ledger legacy_event_baselines receipts file_events contracts idempotency_records; do
   source_count=$(psql "$SOURCE_PSQL_URL" -Atqc "SELECT count(*) FROM public.\"$table\"")
