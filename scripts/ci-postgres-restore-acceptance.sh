@@ -11,7 +11,7 @@ command -v age >/dev/null 2>&1
 command -v docker >/dev/null 2>&1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-target_url="postgresql://postgres:${PGPASSWORD}@localhost:5432/nova_restore_test"
+target_url="postgresql+psycopg://postgres:${PGPASSWORD}@localhost:5432/nova_restore_test"
 pg_container=$(docker ps -q --filter ancestor=postgres:16-alpine | head -n 1)
 test -n "$pg_container"
 export PGPASSWORD
