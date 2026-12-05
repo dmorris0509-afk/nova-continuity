@@ -27,7 +27,7 @@ SQL
 # Ensure runtime can read all objects created by this migration set, including the migration table.
 psql -h localhost -U postgres -d nova_test -v ON_ERROR_STOP=1 -c 'GRANT USAGE ON SCHEMA public TO nova_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA public TO nova_runtime; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO nova_runtime'
 # Dump using the restricted runtime principal, then encrypt with an ephemeral CI-only age key.
-PGPASSWORD="$RUNTIME_PASSWORD" pg_dump -h localhost -U nova_runtime -d nova_test -Fc > "$work/source.dump"
+if ! PGPASSWORD="$RUNTIME_PASSWORD" pg_dump -h localhost -U nova_runtime -d nova_test -Fc > "$work/source.dump" 2> "$work/pg_dump.log"; then cat "$work/pg_dump.log" >&2; exit 1; fi
 age-keygen -o "$work/age-key" 2> "$work/age-keygen.log"
 recipient=$(awk '/public key:/ {print $NF}' "$work/age-keygen.log")
 test -n "$recipient"
