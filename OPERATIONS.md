@@ -28,3 +28,10 @@ Ledger verification uses `TRUSTED_SIGNER_PUBLIC_KEYS`, keyed by signer ID. Verif
 
 ## Operational boundaries
 The Compose stack binds the API to loopback on port 8000 by default. Put a properly configured TLS reverse proxy in front before remote exposure. Back up PostgreSQL and signing keys independently. The filesystem and database cannot participate in one atomic transaction; file-save rollback is compensating behavior, not a distributed transaction. Complete a security review, backup/restore drill, and deployment-specific threat assessment before production use.
+
+## PostgreSQL acceptance check
+After applying migrations to an isolated PostgreSQL test database and configuring `DATABASE_URL`, `LEDGER_SIGNER_KEY`, and `LEDGER_SIGNER_ID`, run:
+
+`PYTHONPATH=. python scripts/phase5_postgres_acceptance.py`
+
+The script creates a uniquely named acceptance contract and event, verifies idempotent replay and the trusted-key ledger chain, and leaves the test records in place for inspection. Run it only against a dedicated test database; it does not delete existing contracts or data.
