@@ -88,13 +88,20 @@ def verify_export(export, trust):
     ledger_by_event = {}
     ordered_ledger = sorted(ledger, key=lambda x: x.get("seq", -1) if isinstance(x, dict) else -1)
     previous = None
+    invalid_ledger_event_seqs = set()
+    chain_compromised = False
     trusted = trust.get("trusted_signer_public_keys", {}) if isinstance(trust, dict) else {}
     policies = trust.get("signer_policies", {}) if isinstance(trust, dict) else {}
     if not isinstance(trusted, dict) or not isinstance(policies, dict):
         errors.append("trust file signer keys and policies must be objects"); trusted = {}; policies = {}
     for expected, record in enumerate(ordered_ledger, 1):
+        errors_before_record = len(errors)
+        event_seq_for_record = None
+        if chain_compromised:
+            errors.append(f"ledger record {expected} descends from an invalid prior record")
         try:
             seq, event_seq = int(record["seq"]), int(record["event_seq"])
+            event_seq_for_record = event_seq
             if seq != expected: errors.append(f"ledger sequence gap: expected {expected}, found {seq}")
             if event_seq in ledger_by_event: errors.append(f"duplicate ledger record for event sequence {event_seq}")
             ledger_by_event[event_seq] = record
@@ -123,6 +130,10 @@ def verify_export(export, trust):
             verified += 1
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             errors.append(f"malformed ledger record: {exc}")
+        if len(errors) > errors_before_record:
+            chain_compromised = True
+            if event_seq_for_record is not None:
+                invalid_ledger_event_seqs.add(event_seq_for_record)
     for seq, event in event_by_seq.items():
         if seq not in ledger_by_event and seq not in baseline_by_seq:
             errors.append(f"event {seq} is neither ledgered nor classified as legacy")
@@ -160,6 +171,7 @@ def verify_export(export, trust):
         event_record = ledger_by_event.get(int(event["seq"])) if str(event.get("seq", "")).isdigit() else None
         if event_record is None: item["errors"].append("attestation event has no ledger record")
         elif event_record.get("binding_version") != 3: item["errors"].append("attestation event is not fully bound by ledger v3")
+        elif int(event.get("seq")) in invalid_ledger_event_seqs: item["errors"].append("attestation event ledger record failed independent chain or signature verification")
         if payload.get("attestation_semantics") != "custodian-quorum-attested; evidence-content-not-independently-fetched-or-verified":
             item["errors"].append("attestation semantics marker missing or unexpected")
         item["status"] = "FAIL" if item["errors"] else "PASS"

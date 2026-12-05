@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Create a transaction-consistent, signed, read-only ledger evidence package.
+"""Create an unsigned, transaction-consistent, read-only ledger export package.
 
-The custody signing key is an independent offline Ed25519 key, not the API or
-operational ledger key. Package layout: ledger-export.json, manifest.json.
+Transfer the package to the independent custody workstation and sign manifest.json
+with scripts/sign_evidence_manifest.py. Package layout: ledger-export.json, manifest.json.
 """
 import argparse
 import hashlib
 import json
 import os
-import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from sqlalchemy import create_engine, select
-from nacl.signing import SigningKey
 
 from backend.models import Event, LedgerRecord, LegacyEventBaseline
 
@@ -34,26 +32,10 @@ def iso(value):
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _key_from_file(path):
-    path = Path(path)
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("custody signing key must be a regular, non-symlink file")
-    if os.name == "posix":
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o077:
-            raise ValueError("custody signing key file permissions must exclude group and other access (use chmod 600)")
-    raw = path.read_text(encoding="utf-8").strip()
-    try: key_bytes = bytes.fromhex(raw)
-    except ValueError as exc: raise ValueError("custody signing key must be 32-byte Ed25519 private-key hex") from exc
-    if len(key_bytes) != 32: raise ValueError("custody signing key must be exactly 32 bytes")
-    return SigningKey(key_bytes)
-
-
-def build_package(engine, output_dir, signing_key_path, source_id):
+def build_package(engine, output_dir, source_id):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     if any(output_dir.iterdir()): raise ValueError("output directory must be empty; refusing to overwrite prior evidence")
-    signing_key = _key_from_file(signing_key_path)
     dialect = engine.dialect.name
     isolation = "REPEATABLE READ; READ ONLY" if dialect == "postgresql" else ("single SQLite read transaction" if dialect == "sqlite" else "transactional snapshot; isolation not asserted")
     connection = engine.connect()
@@ -101,13 +83,9 @@ def build_package(engine, output_dir, signing_key_path, source_id):
         "snapshot_completed_at": iso(completed),
         "export_tool": "Nova Continuity Independent Evidence Exporter",
         "export_tool_version": TOOL_VERSION,
-        "custody_signer_public_key": signing_key.verify_key.encode().hex(),
-        "custody_signer_fingerprint_sha256": sha(signing_key.verify_key.encode()),
     }
-    signature = signing_key.sign(canonical(manifest)).signature.hex()
-    envelope = {"manifest": manifest, "signature_hex": signature}
-    (output_dir / "manifest.json").write_text(json.dumps(envelope, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    return {"package_dir": str(output_dir.resolve()), "manifest": manifest, "signature_hex": signature}
+    (output_dir / "manifest.json").write_text(json.dumps({"manifest": manifest}, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return {"package_dir": str(output_dir.resolve()), "manifest": manifest, "status": "UNSIGNED_PENDING_OFFLINE_CUSTODY_SIGNATURE"}
 
 
 def main(argv=None):
@@ -115,12 +93,11 @@ def main(argv=None):
     parser.add_argument("--database-url", default=os.environ.get("DATABASE_URL"), help="SQLAlchemy URL; defaults to DATABASE_URL")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--source-id", required=True, help="stable non-secret identifier for the source database, e.g. nova-prod-primary")
-    parser.add_argument("--custody-signing-key-file", required=True, type=Path, help="independent offline Ed25519 32-byte private key in hex; chmod 600")
     args = parser.parse_args(argv)
     if not args.database_url: parser.error("--database-url or DATABASE_URL is required")
     engine = create_engine(args.database_url, future=True, pool_pre_ping=True)
     try:
-        result = build_package(engine, args.output_dir, args.custody_signing_key_file, args.source_id)
+        result = build_package(engine, args.output_dir, args.source_id)
     except Exception as exc:
         parser.error(f"evidence export failed: {exc}")
     finally: engine.dispose()

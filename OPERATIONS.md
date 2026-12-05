@@ -194,38 +194,48 @@ The verifier sorts ledger rows by their declared sequence and validates the sequ
 
 ### Authenticated evidence export and custody package (Closure 013)
 
-The export pipeline creates a read-only snapshot package containing `ledger-export.json` and a signed `manifest.json`. It uses a SQLAlchemy transaction to read `events`, `ledger`, and `legacy_event_baselines` in sequence order. PostgreSQL uses `REPEATABLE READ` and `SET TRANSACTION READ ONLY`, and records the PostgreSQL transaction snapshot token. SQLite uses one read transaction. Other dialects are labeled with a generic transaction strategy; no stronger isolation guarantee is claimed.
+The export pipeline creates an **unsigned** read-only snapshot package containing `ledger-export.json` and `manifest.json`. It uses a SQLAlchemy transaction to read `events`, `ledger`, and `legacy_event_baselines` in sequence order. PostgreSQL uses `REPEATABLE READ` and `SET TRANSACTION READ ONLY`, and records the PostgreSQL transaction snapshot token. SQLite uses one read transaction. Other dialects are labeled with a generic transaction strategy; no stronger isolation guarantee is claimed.
 
-The manifest binds the export SHA-256, byte length, record counts, explicit non-secret source ID, source dialect, snapshot strategy/token, acquisition timestamps, exporter version, and custody-signing public-key fingerprint. The manifest is signed with a separate Ed25519 custody key. This must not be the API operational signer or governance recovery key. Generate and retain the custody private key on an independently controlled offline workstation; protect it with owner-only permissions (`chmod 600`). Do not place it in the repository, application environment, container, or database host. The exporter refuses insecure key-file permissions, symlinks, and non-empty output directories.
+The unsigned manifest binds the export SHA-256, byte length, record counts, explicit non-secret source ID, source dialect, snapshot strategy/token, acquisition timestamps, and exporter version. **The database export host never receives the custody private key.** Transfer the package to a separately controlled custody workstation. There, `scripts/sign_evidence_manifest.py` signs the manifest using a dedicated Ed25519 custody key. This key must not be the API operational signer or governance recovery key. Keep the private key on the offline workstation with owner-only permissions (`chmod 600`); do not place it in the repository, application environment, container, or database host. The exporter refuses to overwrite a non-empty output directory.
 
-Example workflow (run from the remediation repository):
+Example workflow:
 
 ```bash
-# On an offline custody workstation, generate a dedicated keypair.
-PYTHONPATH=. .venv311/bin/python -c 'from nacl.signing import SigningKey; k=SigningKey.generate(); print(k.encode().hex()); print(k.verify_key.encode().hex())'
-# Store the private-key hex in a protected file; record the public key out-of-band.
-chmod 600 /secure/offline/nova-evidence-custody.key
-
 # On the authorized source/export host, use a read-only database credential where available.
-PYTHONPATH=. .venv311/bin/python scripts/export_ledger_evidence.py \\
-  --database-url "$DATABASE_URL" \\
-  --source-id nova-prod-primary \\
-  --output-dir /secure/evidence/nova-export-001 \\
+PYTHONPATH=. .venv311/bin/python scripts/export_ledger_evidence.py \
+  --database-url "$DATABASE_URL" \
+  --source-id nova-prod-primary \
+  --output-dir /secure/staging/nova-export-001
+
+# Transfer the unsigned package to the independently controlled custody workstation.
+# On that workstation, generate or access the separately governed Ed25519 key.
+chmod 600 /secure/offline/nova-evidence-custody.key
+PYTHONPATH=. .venv311/bin/python scripts/sign_evidence_manifest.py \
+  /secure/staging/nova-export-001 \
   --custody-signing-key-file /secure/offline/nova-evidence-custody.key
 
-# On an independent verification host, verify package bytes and manifest signature.
-PYTHONPATH=. .venv311/bin/python scripts/verify_evidence_package.py \\
-  /secure/evidence/nova-export-001 \\
+# Record the custody public key through an independent channel and transfer the
+# signed package to an independent verification host.
+PYTHONPATH=. .venv311/bin/python scripts/verify_evidence_package.py \
+  /secure/evidence/nova-export-001 \
   --trusted-custody-public-key <out-of-band-custody-public-key-hex>
 
 # Only after package verification succeeds, replay the ledger using the separate
 # operational and recovery trust anchors described in Closure 012.
-PYTHONPATH=. .venv311/bin/python scripts/verify_ledger_export.py \\
-  /secure/evidence/nova-export-001/ledger-export.json \\
-  --trust /secure/trust/independent-ledger-trust.json \\
+PYTHONPATH=. .venv311/bin/python scripts/verify_ledger_export.py \
+  /secure/evidence/nova-export-001/ledger-export.json \
+  --trust /secure/trust/independent-ledger-trust.json \
   --output /secure/evidence/nova-export-001/replay-report.json
 ```
 
-The exporter never writes to source tables. It refuses to overwrite a non-empty destination. The package verifier requires the custody public key through an independent channel; trusting only the public key embedded in the manifest would not authenticate the package. The raw export, manifest, out-of-band public-key record, acquisition authorization, source identity record, package verification report, and replay report should be preserved together in independently controlled evidence storage. Use a read-only database role and a controlled host; the tool's SELECT-only behavior is not a substitute for database-level least privilege.
+The offline signer refuses insecure key-file permissions, symlinks, malformed keys, and already-signed manifests. The package verifier requires the custody public key through an independent channel; trusting only the public key embedded in the manifest would not authenticate the package. The raw export, signed manifest, out-of-band public-key record, acquisition authorization, source identity record, package verification report, and replay report should be preserved together in independently controlled evidence storage. Use a read-only database role and a controlled host; the tool's SELECT-only behavior is not a substitute for database-level least privilege.
 
 Interpretation boundary: a valid package signature and matching digest establish that the supplied export bytes match a manifest signed by the holder of the corresponding custody private key. They do not prove that the source database is genuine, that the snapshot includes every intended row, that the acquisition host or operator is trustworthy, or that the signer is independent. PostgreSQL snapshot semantics are stronger than the generic fallback; SQLite's transaction is local and must not be described as a PostgreSQL-grade externally coordinated snapshot. Closure 013 provides authenticated package custody and reproducible integrity checks, not proof of source completeness or physical custody independence.
+
+### Closure 014 controlled PostgreSQL acceptance evidence
+
+A controlled acceptance run was executed against an isolated ephemeral PostgreSQL 16.16 instance and a dedicated empty database, not the existing application database. The current exporter, separate offline-signing step, package verifier, and ledger replay were exercised end to end. The snapshot reported `REPEATABLE READ; READ ONLY`; the exported fixture contained 2 events, 2 v3 ledger records, and 0 legacy baselines. The out-of-band custody manifest signature and export digest verified, and the independent replay returned PASS with the two-custodian attestation quorum verified.
+
+Negative acceptance cases were also exercised: changing export bytes after manifest signing caused package verification to FAIL; changing a ledger event payload caused replay to FAIL on event binding, chain hash, and operational signature; the attestation's own reconciliation returned FAIL when its event payload was tampered; and tampering an earlier ledger event caused the later attestation record to be classified as descending from an invalid prior record. The verifier does not allow a later attestation to retain a PASS sub-result when its ledger chain ancestry has failed.
+
+The ephemeral test database and test signing keys were generated solely for this acceptance run. The machine-local acceptance package and report were written under `/tmp/nova-closure014/`; they are not production evidence and must not be represented as such. The controlled run demonstrates PostgreSQL snapshot behavior and end-to-end mechanics, not completeness or trustworthiness of any production database, source host, or real-world custodian.
