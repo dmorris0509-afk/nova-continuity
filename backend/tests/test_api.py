@@ -42,36 +42,29 @@ def _init_schema(conn: sqlite3.Connection):
 
 
 @pytest.fixture
-def client(tmp_path):
-    # create a temporary sqlite DB and assign to main.conn before TestClient is created
-    db_path = tmp_path / "test_events.db"
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
-    _init_schema(conn)
-
-    # assign temporary connection and workspace
-    main.conn = conn
+def client(tmp_path, db_session):
+    from backend.db import get_db
+    def override_get_db():
+        yield db_session
+    main.app.dependency_overrides[get_db] = override_get_db
     ws = tmp_path / "workspace"
     ws.mkdir()
     main.BASE_WORKSPACE = ws
-
-    # create client
     with TestClient(main.app) as c:
         yield c
-
-    # cleanup
-    conn.close()
+    main.app.dependency_overrides.clear()
 
 
 def test_create_and_list_and_lineage(client):
     # create root event
-    r = client.post("/events", params={"name": "RootEvent"})
+    r = client.post("/events", json={"name": "RootEvent"})
     assert r.status_code == 200
     root = r.json()
     assert "id" in root
     root_id = root["id"]
 
     # create child event
-    r = client.post("/events", params={"name": "ChildEvent", "parentId": root_id})
+    r = client.post("/events", json={"name": "ChildEvent", "parentId": root_id})
     assert r.status_code == 200
     child = r.json()
     child_id = child["id"]
@@ -94,16 +87,16 @@ def test_create_and_list_and_lineage(client):
 
 def test_receipt_validation(client):
     # issuing receipt for non-existent event -> 400
-    r = client.post("/events/nonexistent/receipt")
+    r = client.post("/events/nonexistent/receipt", json={})
     assert r.status_code == 400
 
     # create an event then issue receipt
-    r = client.post("/events", params={"name": "EvtForReceipt"})
+    r = client.post("/events", json={"name": "EvtForReceipt"})
     assert r.status_code == 200
     evt = r.json()
     evt_id = evt["id"]
 
-    r = client.post(f"/events/{evt_id}/receipt")
+    r = client.post(f"/events/{evt_id}/receipt", json={})
     assert r.status_code == 200
     receipt = r.json()
     assert receipt["eventId"] == evt_id
@@ -111,7 +104,7 @@ def test_receipt_validation(client):
 
 def test_file_save_and_open_creates_events(client):
     path = "notes/t1.txt"
-    save_resp = client.post("/file/save", params={"path": path, "content": "hello world"})
+    save_resp = client.post("/file/save", json={"path": path, "content": "hello world"})
     assert save_resp.status_code == 200
     save_body = save_resp.json()
     assert save_body["status"] == "saved"
@@ -123,7 +116,7 @@ def test_file_save_and_open_creates_events(client):
     assert resolved_path.read_text(encoding="utf-8") == "hello world"
 
     # open file
-    open_resp = client.post("/file/open", params={"path": path})
+    open_resp = client.post("/file/open", json={"path": path})
     assert open_resp.status_code == 200
     open_body = open_resp.json()
     assert open_body["content"] == "hello world"

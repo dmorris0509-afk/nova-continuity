@@ -11,6 +11,8 @@ from sqlalchemy import select, text
 
 from backend.db import get_db
 from backend.models import Event, Receipt, FileEvent
+from backend.cse.schemas import TransitionRequest
+from backend.cse.service import process_transition
 
 app = FastAPI()
 
@@ -176,7 +178,7 @@ def get_lineage(event_id: str, db: Session = Depends(get_db)):
 
 
 @app.post("/events/{event_id}/receipt", response_model=ReceiptResponse)
-def issue_receipt(event_id: str, body: ReceiptCreate, db: Session = Depends(get_db)):
+def issue_receipt(event_id: str, body: ReceiptCreate = ReceiptCreate(), db: Session = Depends(get_db)):
     status_val = body.status
     details = body.details
 
@@ -282,3 +284,15 @@ def save_file(body: FileSaveRequest, db: Session = Depends(get_db)):
     db.commit()
 
     return FileSaveResponse(eventId=event_id, path=Path(path).as_posix(), status="saved", parentId=parent_id)
+
+
+@app.post("/cse/transition")
+def create_transition(body: TransitionRequest, db: Session = Depends(get_db)):
+    try:
+        return process_transition(db, body.dict(exclude_none=True))
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
