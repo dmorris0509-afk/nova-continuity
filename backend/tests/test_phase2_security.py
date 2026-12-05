@@ -27,13 +27,13 @@ def test_verifier_accepts_valid_chain_and_detects_payload_tampering(db_session, 
     _setup_contract(db_session)
     req = {"entity_type":"widget","action":"create","payload":{"x":3}}
     process_transition(db_session, req)
-    valid = verify_ledger(db_session, signer.public_key_hex())
+    valid = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
     assert valid["valid"] is True
     assert valid["verified_records"] == 1
     event = db_session.query(Event).one()
     event.payload = {"x":999}
     db_session.commit()
-    invalid = verify_ledger(db_session, signer.public_key_hex())
+    invalid = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
     assert invalid["valid"] is False
     assert invalid["reason"] == "payload hash mismatch"
 
@@ -41,19 +41,20 @@ def test_verifier_rejects_invalid_signature(db_session, test_signing_key_hex):
     from backend.ledger.crypto import LocalSigner
     from backend.ledger.append import append_event_with_ledger
     signer = LocalSigner(test_signing_key_hex)
-    append_event_with_ledger(db_session, {"id":"ev-1","name":"test","timestamp":1,"payload":{"a":1}}, signer)
+    append_event_with_ledger(db_session, {"id":"ev-1","name":"test","timestamp":1,"payload":{"a":1}}, signer, signer_id="test-signer")
     row = db_session.query(LedgerRecord).one()
     row.signature = b"bad-signature"
     db_session.commit()
-    result = verify_ledger(db_session, signer.public_key_hex())
+    result = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
     assert result["valid"] is False
     assert result["reason"] == "signature invalid"
 
-def test_http_transition_idempotency_and_ledger_verification(client, db_session):
+def test_http_transition_idempotency_and_ledger_verification(client, db_session, test_signing_key_hex):
     from backend.config import settings
     from backend.ledger.crypto import LocalSigner
-    settings.ledger_signer_key = __import__('backend.tests.conftest', fromlist=['test_signing_key_hex']).test_signing_key_hex.__wrapped__()
+    settings.ledger_signer_key = test_signing_key_hex
     signer = LocalSigner(settings.ledger_signer_key)
+    settings.trusted_signer_public_keys = {"test-signer": signer.public_key_hex()}
     db_session.add(Contract(id="http-contract", name="http widget", entity_type="widget", action="create", schema={"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}, version=1, active=True))
     db_session.commit()
     body = {"entity_type":"widget","action":"create","payload":{"x":7},"idempotency_key":"http-key-1"}
@@ -112,3 +113,24 @@ def test_production_mode_fails_closed_without_auth_configuration(client, monkeyp
     monkeypatch.setattr(settings, "env", "production")
     response = client.get("/events")
     assert response.status_code == 503
+
+
+def test_scope_limited_token_cannot_write(client, monkeypatch):
+    from backend.config import settings
+    from fastapi.testclient import TestClient
+    import backend.main as mainmod
+    monkeypatch.setattr(settings, "api_tokens", {"reader-token": ["events:read"]})
+    monkeypatch.setattr(settings, "api_auth_token", None)
+    with TestClient(mainmod.app, headers={"Authorization": "Bearer reader-token"}) as reader:
+        assert reader.get("/events").status_code == 200
+        assert reader.post("/events", json={"name": "forbidden"}).status_code == 403
+
+
+def test_ledger_verifier_requires_trusted_signer_registry(db_session, test_signing_key_hex):
+    from backend.ledger.append import append_event_with_ledger
+    from backend.ledger.crypto import LocalSigner
+    signer = LocalSigner(test_signing_key_hex)
+    append_event_with_ledger(db_session, {"id":"untrusted-event","name":"test","timestamp":2,"payload":{"x":1}}, signer, signer_id="unknown-signer")
+    result = verify_ledger(db_session, {"test-signer": signer.public_key_hex()})
+    assert result["valid"] is False
+    assert result["reason"] == "untrusted signer"

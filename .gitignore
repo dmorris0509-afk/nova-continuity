@@ -15,3 +15,5 @@ venv/
 # Cursor
 .cursor/
 
+
+.env

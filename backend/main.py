@@ -17,7 +17,6 @@ from backend.models import Event, Receipt, FileEvent
 from backend.cse.schemas import TransitionRequest
 from backend.cse.service import process_transition
 from backend.config import settings
-from backend.ledger.crypto import LocalSigner
 from backend.ledger.verify import verify_ledger
 
 app = FastAPI()
@@ -50,15 +49,22 @@ ALLOWED_TEXT_EXTENSIONS = {
 }
 
 
-def require_api_key(authorization: str | None = Header(default=None)):
-    expected = settings.api_auth_token
-    if not expected:
-        if settings.env.lower() in {"prod", "production"}:
-            raise HTTPException(status_code=503, detail="API authentication is not configured")
-        return
-    supplied = authorization or ""
-    if not supplied.startswith("Bearer ") or not hmac.compare_digest(supplied[7:], expected):
-        raise HTTPException(status_code=401, detail="valid bearer token required", headers={"WWW-Authenticate": "Bearer"})
+def require_scope(required_scope: str):
+    def dependency(authorization: str | None = Header(default=None)):
+        supplied = authorization or ""
+        if not supplied.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="valid bearer token required", headers={"WWW-Authenticate": "Bearer"})
+        token = supplied[7:]
+        configured = settings.api_tokens.get(token)
+        if configured is None and settings.api_auth_token and hmac.compare_digest(token, settings.api_auth_token):
+            configured = ["*"]  # compatibility for existing single-token deployments
+        if configured is None:
+            if settings.env.lower() in {"prod", "production"} and not settings.api_tokens and not settings.api_auth_token:
+                raise HTTPException(status_code=503, detail="API authentication is not configured")
+            raise HTTPException(status_code=401, detail="unknown bearer token", headers={"WWW-Authenticate": "Bearer"})
+        if "*" not in configured and required_scope not in configured:
+            raise HTTPException(status_code=403, detail=f"token lacks required scope: {required_scope}")
+    return dependency
 
 
 def validate_text_path(path: str) -> None:
@@ -151,8 +157,19 @@ def event_exists_db(db: Session, event_id: str) -> bool:
 
 # --- Endpoints ---
 
+
+
+@app.get("/health")
+def health(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="database unavailable") from exc
+    return {"status": "ok"}
+
+
 @app.post("/events", response_model=EventResponse)
-def create_event(body: EventCreate, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
+def create_event(body: EventCreate, db: Session = Depends(get_db), _auth: None = Depends(require_scope("events:write"))):
     name = body.name
     parentId = body.parentId
 
@@ -176,13 +193,13 @@ def create_event(body: EventCreate, db: Session = Depends(get_db), _auth: None =
 
 
 @app.get("/events", response_model=list[EventResponse])
-def list_events(db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
+def list_events(db: Session = Depends(get_db), _auth: None = Depends(require_scope("events:read"))):
     rows = db.execute(select(Event).order_by(Event.timestamp.asc())).scalars().all()
     return [EventResponse(id=r.id, timestamp=r.timestamp, name=r.name, parentId=r.parentId) for r in rows]
 
 
 @app.get("/lineage/{event_id}", response_model=list[EventResponse])
-def get_lineage(event_id: str, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
+def get_lineage(event_id: str, db: Session = Depends(get_db), _auth: None = Depends(require_scope("events:read"))):
     # Use a recursive CTE via raw SQL for portability
     query = text(
         """
@@ -207,7 +224,7 @@ def get_lineage(event_id: str, db: Session = Depends(get_db), _auth: None = Depe
 
 
 @app.post("/events/{event_id}/receipt", response_model=ReceiptResponse)
-def issue_receipt(event_id: str, body: ReceiptCreate = ReceiptCreate(), db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
+def issue_receipt(event_id: str, body: ReceiptCreate = ReceiptCreate(), db: Session = Depends(get_db), _auth: None = Depends(require_scope("receipts:write"))):
     status_val = body.status
     details = body.details
 
@@ -227,13 +244,13 @@ def issue_receipt(event_id: str, body: ReceiptCreate = ReceiptCreate(), db: Sess
 
 
 @app.get("/receipts", response_model=list[ReceiptResponse])
-def list_receipts(db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
+def list_receipts(db: Session = Depends(get_db), _auth: None = Depends(require_scope("receipts:read"))):
     rows = db.execute(select(Receipt)).scalars().all()
     return [ReceiptResponse(id=r.id, eventId=r.eventId, status=r.status, details=r.details) for r in rows]
 
 
 @app.post("/file/open", response_model=FileOpenResponse)
-def open_file(body: FileOpenRequest, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
+def open_file(body: FileOpenRequest, db: Session = Depends(get_db), _auth: None = Depends(require_scope("files:read"))):
     try:
         validate_text_path(body.path)
         resolved = resolve_workspace_path(body.path)
@@ -267,7 +284,7 @@ def open_file(body: FileOpenRequest, db: Session = Depends(get_db), _auth: None 
 
 
 @app.post("/file/save", response_model=FileSaveResponse)
-def save_file(body: FileSaveRequest, db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
+def save_file(body: FileSaveRequest, db: Session = Depends(get_db), _auth: None = Depends(require_scope("files:write"))):
     try:
         validate_text_path(body.path)
         resolved = resolve_workspace_path(body.path)
@@ -319,7 +336,7 @@ def save_file(body: FileSaveRequest, db: Session = Depends(get_db), _auth: None 
 
 
 @app.post("/cse/transition")
-def create_transition(body: TransitionRequest, db: Session = Depends(get_db), _auth: None = Depends(require_api_key), idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+def create_transition(body: TransitionRequest, db: Session = Depends(get_db), _auth: None = Depends(require_scope("transitions:write")), idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     try:
         transition = body.dict(exclude_none=True)
         if idempotency_key:
@@ -336,11 +353,7 @@ def create_transition(body: TransitionRequest, db: Session = Depends(get_db), _a
 
 
 @app.get("/ledger/verify")
-def ledger_verify(db: Session = Depends(get_db), _auth: None = Depends(require_api_key)):
-    if not settings.ledger_signer_key:
-        raise HTTPException(status_code=503, detail="ledger verification key is not configured")
-    try:
-        public_key = LocalSigner(settings.ledger_signer_key).public_key_hex()
-        return verify_ledger(db, public_key)
-    except ValueError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+def ledger_verify(db: Session = Depends(get_db), _auth: None = Depends(require_scope("ledger:verify"))):
+    if not settings.trusted_signer_public_keys:
+        raise HTTPException(status_code=503, detail="trusted signer public-key registry is not configured")
+    return verify_ledger(db, settings.trusted_signer_public_keys)

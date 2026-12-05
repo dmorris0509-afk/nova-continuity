@@ -23,7 +23,8 @@ def process_transition(db, transition):
             if prior.request_hash != request_fingerprint:
                 raise ValueError("idempotency key was already used for a different request")
             event = db.execute(select(Event).where(Event.id == prior.event_id)).scalar_one()
-            return {"event_seq": event.seq, "ledger_seq": None, "event_id": event.id, "message": "duplicate request; original event returned", "replayed": True}
+            ledger_seq = db.execute(select(LedgerRecord.seq).where(LedgerRecord.event_seq == event.seq)).scalar_one_or_none()
+            return {"event_seq": event.seq, "ledger_seq": ledger_seq, "event_id": event.id, "message": "duplicate request; original event returned", "replayed": True}
     contract = db.execute(select(Contract).where(Contract.entity_type == entity_type, Contract.action == action, Contract.active.is_(True)).order_by(Contract.version.desc())).scalars().first()
     if contract is None:
         raise ValueError("no active contract for transition")
@@ -34,10 +35,14 @@ def process_transition(db, transition):
     if not settings.ledger_signer_key:
         raise RuntimeError("LEDGER_SIGNER_KEY must be configured to authorize transitions")
     signer = LocalSigner(settings.ledger_signer_key)
+    signer_id = settings.ledger_signer_id or "local-dev"
+    trusted_key = settings.trusted_signer_public_keys.get(signer_id)
+    if not trusted_key or trusted_key.lower() != signer.public_key_hex().lower():
+        raise RuntimeError("active signing key is not present in the trusted signer registry")
     event_id = str(transition.get("request_id") or uuid.uuid4())
     envelope = {"id": event_id, "name": f"{entity_type}.{action}", "timestamp": int(time.time()), "payload": payload, "metadata": {**(transition.get("metadata") or {}), "contract_id": contract.id, "contract_version": contract.version}}
     try:
-        event_seq, ledger_seq = append_event_with_ledger(db, envelope, signer, signer_id=settings.ledger_signer_id or "local-dev", commit=False)
+        event_seq, ledger_seq = append_event_with_ledger(db, envelope, signer, signer_id=signer_id, commit=False)
         if idempotency_key:
             db.add(IdempotencyRecord(key=idempotency_key, request_hash=request_fingerprint, event_id=event_id))
         db.commit()

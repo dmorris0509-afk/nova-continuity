@@ -14,6 +14,10 @@ def configure_signer(monkeypatch, test_signing_key_hex):
     from backend.config import settings
     monkeypatch.setattr(settings, "ledger_signer_key", test_signing_key_hex)
     monkeypatch.setattr(settings, "ledger_signer_id", "test-signer")
+    from nacl.signing import SigningKey
+    public_key = SigningKey(bytes.fromhex(test_signing_key_hex)).verify_key.encode().hex()
+    monkeypatch.setattr(settings, "trusted_signer_public_keys", {"test-signer": public_key})
+    monkeypatch.setattr(settings, "api_tokens", {})
     monkeypatch.setattr(settings, "api_auth_token", "test-api-token")
     monkeypatch.setattr(settings, "env", "test")
     original_execute = Session.execute
