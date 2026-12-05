@@ -2,6 +2,7 @@ from pydantic import BaseSettings
 
 class Settings(BaseSettings):
     database_url: str = "sqlite:///./events.db"
+    postgres_password: str | None = None
     workspace_path: str = "workspace"
     ledger_signer_key: str | None = None
     ledger_signer_id: str | None = "local-dev"

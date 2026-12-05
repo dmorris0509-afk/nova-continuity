@@ -1,0 +1,44 @@
+from types import SimpleNamespace
+
+import pytest
+from nacl.signing import SigningKey
+
+from backend.deployment_validation import validate_production_configuration
+
+
+def _valid_config():
+    signing = SigningKey.generate()
+    return SimpleNamespace(
+        postgres_password="p" * 32,
+        api_tokens={"t" * 40: ["events:read", "ledger:verify"]},
+        ledger_signer_key=signing.encode().hex(),
+        ledger_signer_id="production-signer-01",
+        trusted_signer_public_keys={"production-signer-01": signing.verify_key.encode().hex()},
+        database_url="postgresql+psycopg://nova:secret@db:5432/nova",
+    )
+
+
+def test_production_configuration_accepts_strong_consistent_secrets():
+    assert validate_production_configuration(_valid_config()) is True
+
+
+@pytest.mark.parametrize("change,expected", [
+    (lambda c: setattr(c, "postgres_password", "REPLACE_WITH_PASSWORD"), "POSTGRES_PASSWORD"),
+    (lambda c: setattr(c, "api_tokens", {"short": ["events:read"]}), "API_TOKENS entry"),
+    (lambda c: setattr(c, "api_tokens", {"t" * 40: ["*"]}), "wildcard is forbidden"),
+    (lambda c: setattr(c, "ledger_signer_key", "not-a-key"), "LEDGER_SIGNER_KEY"),
+    (lambda c: setattr(c, "trusted_signer_public_keys", {}), "TRUSTED_SIGNER_PUBLIC_KEYS"),
+    (lambda c: setattr(c, "database_url", "sqlite:///./events.db"), "PostgreSQL psycopg"),
+])
+def test_production_configuration_rejects_invalid_values(change, expected):
+    config = _valid_config()
+    change(config)
+    with pytest.raises(ValueError, match=expected):
+        validate_production_configuration(config)
+
+
+def test_production_configuration_rejects_signer_registry_mismatch():
+    config = _valid_config()
+    config.trusted_signer_public_keys[config.ledger_signer_id] = "0" * 64
+    with pytest.raises(ValueError, match="does not match"):
+        validate_production_configuration(config)

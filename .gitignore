@@ -16,4 +16,6 @@ venv/
 .cursor/
 
 
-.env
+# Environment files: keep the documented template only
+.env*
+!.env.example

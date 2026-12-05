@@ -18,6 +18,7 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql+psycopg://nova:${POSTGRES_PASSWORD}@db:5432/nova
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       ENV: production
       API_TOKENS: ${API_TOKENS:?Set API_TOKENS in .env}
       LEDGER_SIGNER_KEY: ${LEDGER_SIGNER_KEY:?Set LEDGER_SIGNER_KEY in .env}

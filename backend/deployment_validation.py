@@ -1,0 +1,78 @@
+"""Fail-closed validation for production container configuration."""
+import re
+
+from backend.config import settings
+from backend.ledger.crypto import LocalSigner
+
+_ALLOWED_SCOPES = {
+    "events:read", "events:write", "receipts:read", "receipts:write",
+    "files:read", "files:write", "transitions:write", "ledger:verify",
+}
+_PLACEHOLDER_MARKERS = ("replace_with", "changeme", "example", "placeholder", "your_")
+
+
+def validate_production_configuration(config=settings):
+    """Raise ValueError for missing, placeholder, weak, or inconsistent prod secrets."""
+    problems = []
+
+    def real_secret(label, value, minimum=24):
+        if not isinstance(value, str) or len(value) < minimum:
+            problems.append(f"{label} must contain at least {minimum} characters")
+            return False
+        if any(marker in value.lower() for marker in _PLACEHOLDER_MARKERS):
+            problems.append(f"{label} must not contain a placeholder value")
+            return False
+        return True
+
+    real_secret("POSTGRES_PASSWORD", getattr(config, "postgres_password", None), 24)
+
+    tokens = getattr(config, "api_tokens", None) or {}
+    if not isinstance(tokens, dict) or not tokens:
+        problems.append("API_TOKENS must define at least one scoped bearer token")
+    else:
+        for token, scopes in tokens.items():
+            if not real_secret("API_TOKENS entry", token, 32):
+                continue
+            if not isinstance(scopes, list) or not scopes or "*" in scopes:
+                problems.append("API_TOKENS entries must use non-empty explicit scopes; wildcard is forbidden")
+                continue
+            unknown = set(scopes) - _ALLOWED_SCOPES
+            if unknown:
+                problems.append("API_TOKENS contains unsupported scope names")
+
+    signer_key = getattr(config, "ledger_signer_key", None)
+    signer_id = getattr(config, "ledger_signer_id", None)
+    trusted = getattr(config, "trusted_signer_public_keys", None) or {}
+    if not isinstance(signer_id, str) or not signer_id.strip() or any(x in signer_id.lower() for x in _PLACEHOLDER_MARKERS):
+        problems.append("LEDGER_SIGNER_ID must be a non-placeholder identifier")
+    signer = None
+    if not isinstance(signer_key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", signer_key):
+        problems.append("LEDGER_SIGNER_KEY must be exactly 32 bytes encoded as 64 hexadecimal characters")
+    else:
+        try:
+            signer = LocalSigner(signer_key)
+        except ValueError:
+            problems.append("LEDGER_SIGNER_KEY is not a valid Ed25519 private key")
+
+    if not isinstance(trusted, dict) or not trusted:
+        problems.append("TRUSTED_SIGNER_PUBLIC_KEYS must contain at least one trusted signer")
+    else:
+        for key_id, public_hex in trusted.items():
+            if not isinstance(public_hex, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", public_hex):
+                problems.append("TRUSTED_SIGNER_PUBLIC_KEYS values must be 32-byte hexadecimal public keys")
+                break
+        if signer and signer_id and trusted.get(signer_id, "").lower() != signer.public_key_hex().lower():
+            problems.append("active signer public key does not match its trusted registry entry")
+
+    database_url = getattr(config, "database_url", "")
+    if not isinstance(database_url, str) or not database_url.startswith("postgresql+psycopg://"):
+        problems.append("production DATABASE_URL must use the PostgreSQL psycopg driver")
+
+    if problems:
+        raise ValueError("production configuration rejected: " + "; ".join(problems))
+    return True
+
+
+if __name__ == "__main__":
+    validate_production_configuration()
+    print("production configuration validation: PASS")
