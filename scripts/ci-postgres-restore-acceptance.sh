@@ -29,7 +29,7 @@ psql -h localhost -U postgres -d nova_test -v ON_ERROR_STOP=1 -c 'GRANT USAGE ON
 # Dump using the restricted runtime principal, then encrypt with an ephemeral CI-only age key.
 if ! PGPASSWORD="$RUNTIME_PASSWORD" pg_dump -h localhost -U nova_runtime -d nova_test -Fc > "$work/source.dump" 2> "$work/pg_dump.log"; then cat "$work/pg_dump.log" >&2; exit 1; fi
 age-keygen -o "$work/age-key" 2> "$work/age-keygen.log"
-recipient=$(awk '/public key:/ {print $NF}' "$work/age-keygen.log")
+recipient=$(awk 'tolower($0) ~ /public key:/ {print $NF}' "$work/age-keygen.log")
 test -n "$recipient"
 age -r "$recipient" -o "$work/source.dump.age" "$work/source.dump"
 age -d -i "$work/age-key" -o "$work/decrypted.dump" "$work/source.dump.age"
